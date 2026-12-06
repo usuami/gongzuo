@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """
-render-signal-service — 三路信号统一服务（512 MB Render 版，纯 Python）
+render-signal-service — 两路信号统一服务（512 MB Render 版，纯 Python）
 
 只做信号统一和模拟记录。默认只做模拟，不下真单。
 
-三路信号源（纯 Python 直调 HTTP，无 Node、无本地服务、无本地脚本）：
-  1. MemeRadar 等价源：AVE BSC 热榜，直调
-     GET https://prod.ave-api.com/v2/tokens/trending?chain=bsc&current_page=1&page_size=100
-     请求头 X-API-KEY 取自环境变量 AVE_API_KEY（用户自己在 Render 上设）。
-     没设 AVE_API_KEY 时该路跳过、记入 errors/skipped，服务继续跑另外两路。
-     本代码绝不读取、不复制、不嵌入任何已有的 AVE Key。
-  2. Trend Workbench 替代：币安公开 K 线（主）> OKX 公开 K 线 > Kraken 公开 OHLC（备），无需 Key
+两路信号源（纯 Python 直调 HTTP，无 Node、无本地服务、无本地脚本）：
+  （Meme/AVE 那路已在 v1.4.0 彻底移除，原因见下：BSC Meme 币不在币安合约
+   上线，下不了单，所以不拉了；也不再需要 AVE_API_KEY 环境变量。）
+  1. Trend Workbench 替代：币安公开 K 线（主）> OKX 公开 K 线 > Kraken 公开 OHLC（备），无需 Key
      币安主路：GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100
      币安备路：GET https://data-api.binance.vision/api/v3/klines（同参数）
      OKX：GET https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1H&limit=100
@@ -22,7 +19,7 @@ render-signal-service — 三路信号统一服务（512 MB Render 版，纯 Pyt
      币安放第一是因为下单在币安，价格与币安一致；OKX/Kraken 只是币安在 Render 上
      被地区限制（api.binance.com 常返回 451，data-api.binance.vision 在 2026-12-07
      实测返回 418 I'm a teapot）时的兜底。
-  3. Telegram 频道：四哥AI监控（@binanceai888）公开网页，无需登录、无需 Bot API、无需 token
+  2. Telegram 频道：四哥AI监控（@binanceai888）公开网页，无需登录、无需 Bot API、无需 token
      GET https://t.me/s/binanceai888
      帖子只给现价、涨幅、持仓、资金费率、RSI 和信号行（观望 / 派发做空 /
      空单失效·观望 / 周期延续），不给入场价、止损、止盈。
@@ -30,25 +27,26 @@ render-signal-service — 三路信号统一服务（512 MB Render 版，纯 Pyt
 
 风控规则（只做模拟，不执行真交易）：
   - 单笔风险 = 当时本金的 1%；仓位由止损距离倒推，名义仓位 = 可亏金额 / 止损幅度。
-  - Meme、BTC/ETH 两类同时最多只持 1 个模拟仓，共用名额。
-  - Meme 现货：只做多、永远无杠杆；止损 -10%，TP1 +20%（卖一半，剩余止损移到成本价），TP2 +40%（全平）。
+  - BTC/ETH 最多只持 1 个模拟仓。
   - BTC/ETH 永续：止损/止盈按近期摆动高低点定，盈亏比 >= 1:2 才开；
     可以加杠杆，但杠杆只是按风险倒推算出来的倍数，绝不因加杠杆放大风险。
-  - BTC 不配合时，Meme 新多单全部不开；已有持仓仍按原止损/止盈管理。
+    止盈分两档：TP1 卖一半，TP2 全平。
+  - 1h 与 4h 趋势不同向时不新开单；已有持仓仍按原止损/止盈管理。
   - TG 规则：观望类得 0 分；派发做空拦截多单、TG 单独不开空（只有当别路已为
     同一币判定出做空时，TG 派发做空才算做空共振 +10）；资金费率绝对值 >= 0.001、
     RSI >= 85、已离底 >= 35% 任一触发即拦截多单；TG 共振 +10 只在信号既不是
-    派发做空、也不是观望类，且未被拦截线拦住、同一币已在 Meme 过门列表里时才给。
+    派发做空、也不是观望类，且未被拦截线拦住、同一币已在趋势信号列表里时才给。
 
-实盘开关（默认关闭，见 _live_trading_status）：
-  - 环境变量 LIVE_TRADING=false 为默认。false 时只记模拟信号，绝不调用任何
-    币安下单接口，绝不读取任何币安 Key。
-  - 用户自己在 Render 上把 LIVE_TRADING=true 后，仍需同时设置
-    BINANCE_API_KEY / BINANCE_API_SECRET 才算开启；缺任一 Key 则仍按模拟跑，
-    并在 /health 里说明原因。本服务不实现提现，任何提现相关调用一律拒绝。
-  - 即使开关开启，本版本也不会自动下单：execute_live_order() 只是一个
-    带守卫的占位函数，返回未执行，真正的下单实现需用户看完代码、自行补齐
-    并再次确认后才可启用。默认路径永远是模拟。
+实盘开关（默认关闭，见 _live_trading_status，v1.4.0 下单函数已实现）：
+  - 环境变量 LIVE_TRADING=false 为默认，DRY_RUN=true 为默认。
+    真发单必须同时满足：LIVE_TRADING=true 且 DRY_RUN=false 且
+    BINANCE_API_KEY / BINANCE_API_SECRET 都已由用户自己在 Render 设好。
+    缺任一条件就只做模拟 / 演练，绝不调用币安下单接口。
+    用户原话是“先不下”，所以出厂状态就是只演练不发单。
+  - 只允许 BTCUSDT / ETHUSDT 永续，白名单外（含所有 Meme BSC 土狗）
+    一律不走实盘，只能记模拟单；最多只持 1 个实盘仓；RR < 1:2、
+    名义价值 < 5 USDT、所需杠杆 > 5x 的一律不开。
+  - 本服务不实现提现，任何提现相关调用一律拒绝。
 
 轻量说明（Render 512 MB）：
   - Python  only，无 Node、无 Trend Workbench 服务、无子进程、无后台线程、
@@ -58,18 +56,22 @@ render-signal-service — 三路信号统一服务（512 MB Render 版，纯 Pyt
     uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
 
 用法：uvicorn main:app --host 127.0.0.1 --port 8000
-端点：GET /health /signals /paper
+端点：GET /health /signals /paper；POST /trade/dry-run /trade/live
 """
 
+import hashlib
+import hmac
+import math
 import os
 import re
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import requests
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -90,19 +92,11 @@ BINANCE_VISION_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
 # Kraken 公开 OHLC，无需 Key。OKX 不通时改调 Kraken。
 KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
-AVE_TRENDING_URL = "https://prod.ave-api.com/v2/tokens/trending"
 
 LEDGER_PATH = os.environ.get(
     "PAPER_LEDGER",
     str(Path.home() / "workspace/paper-trading-5u.md"),
 )
-
-# MemeRadar 过滤（v2.2.0 已验证）
-MEME_MCAP_MIN, MEME_MCAP_MAX = 10_000, 150_000
-MEME_MCAP_PRIORITY_MIN, MEME_MCAP_PRIORITY_MAX = 20_000, 80_000
-MEME_TVL_MIN = 3_000
-MEME_AGE_MIN_MINUTES = 5
-MEME_TAX_MAX = 5.0
 
 # Telegram 过滤线（2026-12-07 用户确认：TG 只做过滤/否决和共振）
 TG_FUNDING_MAX_ABS = 0.001
@@ -110,43 +104,258 @@ TG_RSI_MAX = 85
 TG_OFF_BOTTOM_MAX = 35.0
 
 # ---------------------------------------------------------------- 实盘开关（默认关闭）
-def _live_trading_status() -> dict[str, Any]:
-    """返回实盘开关状态。默认 false；true 也必须同时有币安 Key 才算开启。
+# v1.4.0：下单函数已实现，但默认仍不下真单。
+# 真正发单必须同时满足三条，缺一不可：
+#   LIVE_TRADING=true（默认 false） AND DRY_RUN=false（默认 true）
+#   AND BINANCE_API_KEY + BINANCE_API_SECRET 都已由用户自己在 Render 设好。
+# 只要有一条不满足，就只做模拟 / 演练，绝不调用币安下单接口。
+# 用户原话是“先不下”，所以出厂状态就是 DRY_RUN=true，只演练不发单。
+BINANCE_FAPI_BASE = "https://fapi.binance.com"
+# 实盘白名单：只允许 BTCUSDT / ETHUSDT 永续。Meme BSC 土狗不在币安合约
+# 上线，任何其他币一律不走实盘，只能记模拟单。
+LIVE_ALLOWLIST: dict[str, dict[str, float]] = {
+    "BTCUSDT": {"step": 0.001, "min_qty": 0.001},
+    "ETHUSDT": {"step": 0.01, "min_qty": 0.01},
+}
+MIN_NOTIONAL_USDT = 5.0  # 币安合约最小名义价值（约 5 USDT）
+MAX_LEVERAGE = 5  # BTC/ETH 永续杠杆上限（5U 计划原定上限）
+RISK_PER_TRADE = 0.01  # 单笔风险 = 本金的 1%
+# 本进程内已开实盘仓（单 worker 内存记录，最多 1 个）。服务重启即清空，
+# 不是持久账本；真正的持仓以币安账户为准，下单前仍会再次校验。
+_OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 
-    本服务不实现提现；任何提现调用都不存在，开启也不代表自动下单
-    （execute_live_order() 是带守卫的占位函数，见下）。
+
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dry_run_enabled() -> bool:
+    """DRY_RUN 默认 true：只演练、不发单。设 false 才允许真发单。"""
+    return _env_bool("DRY_RUN", True)
+
+
+def _live_trading_status() -> dict[str, Any]:
+    """返回实盘开关状态。
+
+    live_trading=True 仅当 LIVE_TRADING=true 且 DRY_RUN=false 且
+    BINANCE_API_KEY + BINANCE_API_SECRET 齐全。其他任何情况都只做模拟。
+    本服务不实现提现；任何提现调用都不存在。
     """
-    requested = os.environ.get("LIVE_TRADING", "false").strip().lower() in (
-        "1", "true", "yes", "on",
-    )
+    requested = _env_bool("LIVE_TRADING", False)
+    dry_run = _dry_run_enabled()
     has_key = bool(os.environ.get("BINANCE_API_KEY"))
     has_secret = bool(os.environ.get("BINANCE_API_SECRET"))
+    base = {"live_trading_requested": requested, "dry_run": dry_run,
+            "binance_keys_present": bool(has_key and has_secret)}
     if not requested:
-        return {"live_trading": False, "paper_only": True,
+        return {**base, "live_trading": False, "paper_only": True,
                 "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
+    if dry_run:
+        return {**base, "live_trading": False, "paper_only": True,
+                "reason": "DRY_RUN=true（默认），只演练、不发真单；"
+                          "真下单需把 DRY_RUN 设为 false"}
     if not (has_key and has_secret):
-        return {"live_trading": False, "paper_only": True,
-                "reason": "LIVE_TRADING=true 但 BINANCE_API_KEY/BINANCE_API_SECRET 未齐全，仍按模拟跑"}
-    return {"live_trading": True, "paper_only": False,
-            "reason": "LIVE_TRADING=true 且币安 Key 已设置；但本版本不自动下单，"
-                      "execute_live_order() 为占位函数，下单需用户自行补齐并确认"}
+        return {**base, "live_trading": False, "paper_only": True,
+                "reason": "LIVE_TRADING=true 且 DRY_RUN=false，"
+                          "但 BINANCE_API_KEY/BINANCE_API_SECRET 未齐全，仍按模拟跑"}
+    return {**base, "live_trading": True, "paper_only": False,
+            "reason": "LIVE_TRADING=true、DRY_RUN=false、币安 Key 齐全，实盘已开启"}
+
+
+def _round_down_qty(qty: float, step: float) -> float:
+    return math.floor(qty / step) * step
+
+
+def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
+    """按 5U 规则算出下单预览，不发任何请求、不记仓。
+
+    入参：symbol（BTCUSDT/ETHUSDT）、side（LONG/SHORT）、entry、stop、
+    tp1、tp2、equity_usdt（默认 5.0）。
+    校验：白名单、方向与止损/止盈顺序、RR >= 1:2（按 TP2 算）、
+    单笔风险 1%、名义仓位 = 风险 / 止损幅度、数量按步长向下取整、
+    名义价值 >= 5 USDT、所需杠杆 <= 5x、TP1 能分出半仓。
+    非白名单币（含所有 Meme BSC 土狗）直接返回 paper_only，
+    理由写明“该币未在币安合约上线”。
+    """
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    if symbol not in LIVE_ALLOWLIST:
+        return {"ok": False, "paper_only": True, "executed": False,
+                "symbol": symbol or None,
+                "reason": f"{symbol or '未知币'} 未在币安合约白名单 "
+                          "(仅 BTCUSDT/ETHUSDT)，Meme BSC 土狗不在币安合约上线，"
+                          "币安上下不了，只能记模拟单"}
+    side_raw = str(payload.get("side") or "LONG").strip().upper()
+    if side_raw in ("LONG", "BUY"):
+        side, binance_side = "LONG", "BUY"
+    elif side_raw in ("SHORT", "SELL"):
+        side, binance_side = "SHORT", "SELL"
+    else:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": f"side 只能是 LONG/SHORT，收到 {side_raw}"}
+    entry = _f(payload.get("entry"))
+    stop = _f(payload.get("stop"))
+    tp1 = _f(payload.get("tp1"))
+    tp2 = _f(payload.get("tp2"))
+    equity = _f(payload.get("equity_usdt"), 5.0)
+    if entry is None or stop is None or tp1 is None or tp2 is None \
+            or equity is None or entry <= 0 or stop <= 0 \
+            or tp1 <= 0 or tp2 <= 0 or equity <= 0:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": "entry/stop/tp1/tp2/equity_usdt 必须都是大于 0 的数字"}
+    if side == "LONG" and not (stop < entry < tp1 < tp2):
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": "做多要求 stop < entry < tp1 < tp2，价格顺序不对"}
+    if side == "SHORT" and not (stop > entry > tp1 > tp2):
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": "做空要求 stop > entry > tp1 > tp2，价格顺序不对"}
+    stop_dist = abs(entry - stop)
+    tp2_dist = abs(tp2 - entry)
+    rr = tp2_dist / stop_dist if stop_dist else 0.0
+    if rr < 2.0:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": f"盈亏比 {rr:.2f} < 1:2，按 5U 规则不开单"}
+    risk_usdt = equity * RISK_PER_TRADE
+    stop_frac = stop_dist / entry
+    nominal = risk_usdt / stop_frac if stop_frac else 0.0
+    step = LIVE_ALLOWLIST[symbol]["step"]
+    qty = _round_down_qty(nominal / entry, step)
+    notional = qty * entry
+    if qty <= 0 or notional < MIN_NOTIONAL_USDT:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": f"算出的数量 {qty} / 名义价值 {notional:.2f} USDT "
+                          f"低于币安合约最小名义价值 {MIN_NOTIONAL_USDT} USDT，"
+                          "本金太小开不了这单（5U 本金约 5 USDT 时 BTC/ETH 合约"
+                          "常因最小名义价值被挡，需等本金变大或止损更近）"}
+    leverage_needed = nominal / equity if equity else 0.0
+    if leverage_needed > MAX_LEVERAGE:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": f"所需杠杆 {leverage_needed:.1f}x 超过上限 "
+                          f"{MAX_LEVERAGE}x，按 5U 规则不开单"}
+    leverage = max(1, math.ceil(leverage_needed))
+    tp1_qty = _round_down_qty(qty / 2.0, step)
+    if tp1_qty < step:
+        return {"ok": False, "paper_only": False, "symbol": symbol,
+                "reason": f"数量 {qty} 太小，分不出 TP1 半仓（步长 {step}），不开单"}
+    return {
+        "ok": True, "paper_only": False, "symbol": symbol, "side": side,
+        "binance_side": binance_side, "entry": entry, "stop": stop,
+        "tp1": tp1, "tp2": tp2, "equity_usdt": equity,
+        "risk_usdt": round(risk_usdt, 4),
+        "stop_distance_pct": round(stop_frac * 100, 4),
+        "reward_risk": round(rr, 2),
+        "nominal_usdt": round(nominal, 2),
+        "quantity": qty, "notional_usdt": round(notional, 2),
+        "tp1_quantity": tp1_qty,
+        "tp2_quantity": round(qty - tp1_qty, 6),
+        "leverage": leverage,
+        "order_type": "MARKET",
+        "stop_type": "STOP_MARKET", "tp_type": "TAKE_PROFIT_MARKET",
+    }
+
+
+def _binance_futures_signed_request(method: str, path: str,
+                                    params: dict[str, Any]) -> dict[str, Any]:
+    """向币安 USDT 合约（fapi）发 HMAC-SHA256 签名请求。
+
+    只在 execute_live_order() 的实盘路径里调用。Key/Secret 只从环境变量
+    读，绝不写进代码、日志或返回值；日志里只记接口路径和币种。
+    提现接口不存在，本函数只调 /fapi/v1/leverage 和 /fapi/v1/order。
+    """
+    api_key = os.environ.get("BINANCE_API_KEY", "")
+    api_secret = os.environ.get("BINANCE_API_SECRET", "")
+    if not api_key or not api_secret:
+        raise RuntimeError("BINANCE_API_KEY/BINANCE_API_SECRET 未设置")
+    body = dict(params)
+    body["timestamp"] = int(time.time() * 1000)
+    body["recvWindow"] = 5000
+    query = urllib.parse.urlencode(body)
+    signature = hmac.new(api_secret.encode(), query.encode(),
+                         hashlib.sha256).hexdigest()
+    url = f"{BINANCE_FAPI_BASE}{path}?{query}&signature={signature}"
+    resp = requests.request(
+        method, url,
+        headers={"X-MBX-APIKEY": api_key, "Accept": "application/json"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if isinstance(data, dict) and data.get("code"):
+        raise RuntimeError(f"币安返回错误 {data.get('code')}: {data.get('msg')}")
+    return data
 
 
 def execute_live_order(order: dict[str, Any]) -> dict[str, Any]:
-    """实盘下单占位函数：本版本永远不执行真单。
+    """实盘下单（v1.4.0 已实现，但默认关闭）。
 
-    守卫：只有 _live_trading_status()["live_trading"] 为 True 才继续；
-    即使继续，本版本也只返回未执行，不调用任何币安下单接口，
-    更不调用任何提现接口（提现不在本服务的能力范围内）。
+    守卫顺序：白名单与 5U 校验（_build_order_preview）→ 实盘开关
+    （LIVE_TRADING=true 且 DRY_RUN=false 且 Key 齐全）→ 最多 1 个实盘仓
+    → 先设杠杆，再市价开仓，再挂止损（STOP_MARKET 全平）和止盈
+    （TP1 减半仓 TAKE_PROFIT_MARKET，TP2 全平 TAKE_PROFIT_MARKET）。
+    DRY_RUN=true 或开关未开时只返回预览，绝不发请求。非白名单币
+    永远走模拟，不会发到币安。提现不在本服务的能力范围内，没有任何
+    提现调用。
     """
+    preview = _build_order_preview(order)
+    if not preview.get("ok"):
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False, **preview}
     status = _live_trading_status()
     if not status["live_trading"]:
-        return {"executed": False, "reason": f"实盘未开启：{status['reason']}"}
-    return {"executed": False,
-            "reason": "实盘下单未实现：本版本为纸上模拟服务，不自动下单；"
-                      "如需实盘，请用户看完代码、自行实现合约下单（仅限合约权限、"
-                      "禁止提现、绑定 IP 白名单）并再次确认后再启用。调用未执行。",
-            "order_received": {k: order.get(k) for k in ("symbol", "side", "quantity") if k in order}}
+        return {"executed": False, "dry_run": status["dry_run"],
+                "sent_to_binance": False, "preview": preview,
+                "reason": f"实盘未开启：{status['reason']}，只返回预览，未发单"}
+    symbol = preview["symbol"]
+    if _OPEN_LIVE_POSITIONS and symbol not in _OPEN_LIVE_POSITIONS:
+        return {"executed": False, "dry_run": False, "sent_to_binance": False,
+                "preview": preview,
+                "reason": "已有 1 个实盘仓在持仓中，最多只持 1 仓，不开新单"}
+    try:
+        # 1) 设杠杆（仅合约权限，不涉及提现）。
+        _binance_futures_signed_request(
+            "POST", "/fapi/v1/leverage",
+            {"symbol": symbol, "leverage": preview["leverage"]})
+        # 2) 市价开仓。
+        entry_resp = _binance_futures_signed_request(
+            "POST", "/fapi/v1/order",
+            {"symbol": symbol, "side": preview["binance_side"],
+             "type": "MARKET", "quantity": preview["quantity"]})
+        # 3) 止损：STOP_MARKET，全平。
+        sl_resp = _binance_futures_signed_request(
+            "POST", "/fapi/v1/order",
+            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
+             "type": "STOP_MARKET", "stopPrice": preview["stop"],
+             "closePosition": "true"})
+        # 4) TP1：减半仓。
+        tp1_resp = _binance_futures_signed_request(
+            "POST", "/fapi/v1/order",
+            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
+             "type": "TAKE_PROFIT_MARKET", "stopPrice": preview["tp1"],
+             "quantity": preview["tp1_quantity"], "reduceOnly": "true"})
+        # 5) TP2：剩余全平。
+        tp2_resp = _binance_futures_signed_request(
+            "POST", "/fapi/v1/order",
+            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
+             "type": "TAKE_PROFIT_MARKET", "stopPrice": preview["tp2"],
+             "closePosition": "true"})
+    except Exception as e:
+        return {"executed": False, "dry_run": False, "sent_to_binance": True,
+                "preview": preview,
+                "reason": f"币安下单中途失败（可能已部分成交，请立即去币安 App 查持仓/委托）：{e}",
+                "warning": "部分委托可能已成交，不要重复下单，先去币安 App 核对"}
+    _OPEN_LIVE_POSITIONS[symbol] = {
+        "side": preview["side"], "quantity": preview["quantity"],
+        "entry_order_id": entry_resp.get("orderId"),
+        "time": _now_iso(),
+    }
+    return {"executed": True, "dry_run": False, "sent_to_binance": True,
+            "preview": preview,
+            "entry_order": {k: entry_resp.get(k) for k in ("orderId", "symbol", "side", "status", "executedQty", "avgPrice") if k in entry_resp},
+            "stop_order": {k: sl_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in sl_resp},
+            "tp1_order": {k: tp1_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in tp1_resp},
+            "tp2_order": {k: tp2_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in tp2_resp}}
 
 
 # ---------------------------------------------------------------- 工具
@@ -291,116 +500,7 @@ def fetch_telegram() -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- 信号源 2：AVE / MemeRadar（直调 HTTP）
-def fetch_ave_trending() -> dict[str, Any]:
-    """直调 AVE BSC 热榜（MemeRadar 同款发现源），按市值/池子/年龄初筛。
-
-    AVE_API_KEY 未设置时跳过该路、记入 error，不失败、不索要密钥。
-    本函数只读环境变量 AVE_API_KEY，绝不读取本地任何密钥文件。
-    """
-    out: dict[str, Any] = {
-        "source": "meme-radar(ave-bsc)",
-        "ok": False,
-        "counts": {"trending": 0, "in_range": 0, "qualified": 0},
-        "passed": [],
-        "excluded": [],
-        "error": None,
-        "skipped": False,
-    }
-    api_key = os.environ.get("AVE_API_KEY", "").strip()
-    if not api_key:
-        out["skipped"] = True
-        out["error"] = (
-            "AVE_API_KEY 未设置，Meme 路跳过（Render 上需用户自己在环境变量里设；"
-            "不设也不影响 TG + BTC 趋势两路）"
-        )
-        return out
-    try:
-        resp = requests.get(
-            AVE_TRENDING_URL,
-            params={"chain": "bsc", "current_page": 1, "page_size": 100},
-            headers={"X-API-KEY": api_key, "Accept": "application/json"},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as e:
-        # 401/403 按规则不重试，等下一轮；这里只记录，不抛错。
-        out["error"] = f"AVE trending fetch failed: {e}"
-        return out
-
-    # 直调返回形状与 helper 相同：data.data.tokens；兼容 data.tokens / data.data 为 list 的情况。
-    tokens: list = []
-    if isinstance(data, dict):
-        inner = data.get("data")
-        if isinstance(inner, dict):
-            tokens = inner.get("tokens") or []
-        elif isinstance(inner, list):
-            tokens = inner
-        elif isinstance(data.get("tokens"), list):
-            tokens = data["tokens"]
-    out["counts"]["trending"] = len(tokens)
-    now = time.time()
-    for t in tokens:
-        if not isinstance(t, dict):
-            continue
-        mcap = _f(t.get("market_cap"))
-        tvl = _f(t.get("tvl")) or _f(t.get("main_pair_tvl"))
-        created = _f(t.get("created_at"))
-        age_min = (now - created) / 60.0 if created else None
-        symbol = str(t.get("symbol") or t.get("name") or "").upper()
-        address = t.get("token")
-        chg5m = _f(t.get("token_price_change_5m"))
-        chg1h = _f(t.get("token_price_change_1h"))
-        vol5m = _f(t.get("token_tx_volume_usd_5m"))
-        buy_tax = _f(t.get("buy_tax"))
-        sell_tax = _f(t.get("sell_tax"))
-        price = _f(t.get("current_price_usd"))
-        rec = {
-            "symbol": symbol,
-            "address": address,
-            "name": t.get("name"),
-            "price": price,
-            "market_cap": mcap,
-            "tvl": tvl,
-            "age_minutes": round(age_min, 1) if age_min is not None else None,
-            "change5m": chg5m,
-            "change1h": chg1h,
-            "volume5m_usd": vol5m,
-            "buy_tax": buy_tax,
-            "sell_tax": sell_tax,
-        }
-        if mcap is None or not (MEME_MCAP_MIN <= mcap <= MEME_MCAP_MAX):
-            continue
-        if tvl is None or tvl < MEME_TVL_MIN:
-            continue
-        if age_min is None or age_min < MEME_AGE_MIN_MINUTES:
-            continue
-        out["counts"]["in_range"] += 1
-        reasons: list[str] = []
-        if chg5m is None or chg5m <= 0:
-            reasons.append(f"5 分钟涨幅 {chg5m}% 不为正")
-        if chg1h is None or chg1h < 0:
-            reasons.append(f"1 小时涨幅 {chg1h}% 在跌")
-        if buy_tax is not None and buy_tax > MEME_TAX_MAX:
-            reasons.append(f"买税 {buy_tax}% 超过 5%")
-        if sell_tax is not None and sell_tax > MEME_TAX_MAX:
-            reasons.append(f"卖税 {sell_tax}% 超过 5%")
-        if vol5m is not None and vol5m < 100:
-            reasons.append(f"5 分钟成交只有 {vol5m} 美元，量太小")
-        if reasons:
-            rec["reason"] = "；".join(reasons)
-            out["excluded"].append(rec)
-        else:
-            rec["reason"] = "市值/池子/年龄达标，5 分钟涨、1 小时不跌、税 <= 5%"
-            rec["priority_range"] = MEME_MCAP_PRIORITY_MIN <= mcap <= MEME_MCAP_PRIORITY_MAX
-            out["passed"].append(rec)
-    out["counts"]["qualified"] = len(out["passed"])
-    out["ok"] = True
-    return out
-
-
-# ---------------------------------------------------------------- 信号源 3：币安 K 线（主）> OKX K 线 > Kraken OHLC（备）
+# ---------------------------------------------------------------- 信号源 2：币安 K 线（主）> OKX K 线 > Kraken OHLC（备）
 def fetch_trend() -> dict[str, Any]:
     """直调币安公开 K 线查 BTC/ETH 的 1h/4h，算 BTC 是否配合。
 
@@ -411,7 +511,7 @@ def fetch_trend() -> dict[str, Any]:
     是因为下单在币安，价格与币安一致；OKX/Kraken 是币安在 Render 上
     被地区限制（451 / 418）时的兜底。
     四路都失败才跳过这步、记入 error，不停服务；此时 btc_cooperates
-    为 None，Meme 新单按保守规则不开。
+    为 None，BTC/ETH 新单按保守规则不开。
     BTC 配合规则不变：1h 最近收盘价高于 20 根前收盘价，且 4h 最近
     收盘价不低于 20 根前收盘价。
     """
@@ -549,13 +649,11 @@ def fetch_trend() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 统一评分
-def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
-    """把三路结果统一成一个格式，按共振打分排序。
+def unify(trend: dict, tg: dict) -> dict[str, Any]:
+    """把两路结果统一成一个格式，按共振打分排序（只剩 BTC/ETH 趋势 + TG）。
 
-    评分：过本源全部过滤 +50；每多一路来源 +30；Meme 优先市值范围 +10；
-    TG 共振 +10；上限 100。
-    可开单（eligible_to_open）要求：过本源过滤，且 Meme 多单需 BTC 配合；
-    24h 涨幅 > 35%、BTC 不配合、TG 拦截线触发的一律不可开单，原因写进 reason。
+    评分：过本源过滤 +50；每多一路来源 +30；TG 共振 +10；上限 100。
+    可开单（eligible_to_open）要求：1h 与 4h 趋势同向，且 TG 拦截线未触发。
     TG 单独不产生开单信号：TG 派发做空只拦截多单，或在别路已判定
     同一币做空时算做空共振；观望类得 0 分。
     """
@@ -593,17 +691,6 @@ def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
             if item.get(k) is None and base.get(k) is not None:
                 item[k] = base[k]
 
-    for rec in ave.get("passed", []):
-        bonus = 10 if rec.get("priority_range") else 0
-        if btc_ok is False:
-            add(rec["symbol"], "meme-radar", rec, False, 50 + bonus,
-                "Meme 达标，但 BTC 不配合，新多单不开")
-        elif btc_ok is None:
-            add(rec["symbol"], "meme-radar", rec, False, 50 + bonus,
-                "Meme 达标，但 BTC 趋势未知，保守不开新单")
-        else:
-            add(rec["symbol"], "meme-radar", rec, True, 50 + bonus,
-                "Meme 现货达标：止损 -10%，TP1 +20%，TP2 +40%，永无杠杆")
     for key in ("btc", "eth"):
         t = trend.get(key) or {}
         if t.get("aligned") and t.get("direction"):
@@ -636,10 +723,10 @@ def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
                     if r not in item["reason"]:
                         item["reason"] += f"；{r}"
             # 3) 共振 +10：TG 信号既不是派发做空、也不是观望类（观望 /
-            #    空单失效·观望得 0 分）时，同一币在 Meme 过门列表里
+            #    空单失效·观望得 0 分）时，同一币在趋势信号列表里
             #    才加分。实际可加分的信号类型主要是“周期延续”。
             if sig_type not in ("distribution_short", "watch", "short_invalid_watch"):
-                if not tg.get("blocks_long") and "meme-radar" in item["sources"]:
+                if not tg.get("blocks_long") and "trend-klines" in item["sources"]:
                     if "telegram" not in item["sources"]:
                         item["sources"].append("telegram")
                     item["score"] += 10
@@ -661,7 +748,7 @@ def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="render-signal-service", version="1.3.2")
+app = FastAPI(title="render-signal-service", version="1.4.0")
 
 
 @app.get("/health")
@@ -670,9 +757,12 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.3.2",
+        "version": "1.4.0",
         "paper_only": live["paper_only"],
         "live_trading": live["live_trading"],
+        "live_trading_requested": live["live_trading_requested"],
+        "dry_run": live["dry_run"],
+        "binance_keys_present": live["binance_keys_present"],
         "live_trading_reason": live["reason"],
         "no_real_trading": not live["live_trading"],
         "no_binance_keys": not bool(os.environ.get("BINANCE_API_KEY")),
@@ -682,19 +772,18 @@ def health() -> dict[str, Any]:
 
 @app.get("/signals")
 def signals() -> dict[str, Any]:
-    """实时跑三路检查，返回统一信号列表。默认只读信号，不下单。"""
+    """实时跑两路检查，返回统一信号列表。默认只读信号，不下单。"""
     started = time.time()
-    ave = fetch_ave_trending()
     trend = fetch_trend()
     tg = fetch_telegram()
-    result = unify(ave, trend, tg)
+    result = unify(trend, tg)
     live = _live_trading_status()
     errors = [
         f"{s['source']}: {s['error']}"
-        for s in (ave, trend, tg) if s.get("error")
+        for s in (trend, tg) if s.get("error")
     ]
     skipped = [
-        s["source"] for s in (ave, trend, tg) if s.get("skipped")
+        s["source"] for s in (trend, tg) if s.get("skipped")
     ]
     resp: dict[str, Any] = {
         "generated_at_utc": _now_iso(),
@@ -703,10 +792,8 @@ def signals() -> dict[str, Any]:
                   "endpoint_used": trend.get("endpoint_used")},
         "counts": {
             "telegram": tg.get("counts"),
-            "meme_radar": ave.get("counts"),
             "telegram_symbols": len(tg.get("candidates", [])),
             "telegram_blocked_long": len(tg.get("blocked", [])),
-            "meme_qualified": len(ave.get("passed", [])),
             "unified": len(result["unified"]),
             "eligible_to_open": len(result["eligible"]),
             "blocked": len(result["blocked"]),
@@ -719,7 +806,6 @@ def signals() -> dict[str, Any]:
         "blocked": result["blocked"],
         "sources_ok": {
             "telegram": tg.get("ok"),
-            "meme_radar": ave.get("ok"),
             "trend_binance_klines": trend.get("ok"),
         },
         "skipped": skipped,
@@ -729,8 +815,7 @@ def signals() -> dict[str, Any]:
         "rules": {
             "risk_per_trade": "本金的 1%",
             "max_open_positions": 1,
-            "meme": "现货只做多、永无杠杆，止损 -10%，TP1 +20%，TP2 +40%",
-            "btc_eth": "止损/止盈按摆动高低点定，RR >= 1:2，可加杠杆（杠杆只是按风险倒推的倍数）",
+            "btc_eth": "止损/止盈按摆动高低点定，RR >= 1:2，可加杠杆（杠杆只是按风险倒推的倍数），TP1 卖一半，TP2 全平",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
         },
@@ -766,3 +851,51 @@ def paper() -> dict[str, Any]:
         "realized_pnl_usdt": float(realized) if realized else None,
         "head": head,
     }
+
+
+# ---------------------------------------------------------------- 下单端点（v1.4.0，默认只演练）
+@app.post("/trade/dry-run")
+def trade_dry_run(payload: dict = Body(...)) -> dict[str, Any]:
+    """演练下单：只算预览，不发任何请求、不记仓、不碰币安。
+
+    入参：symbol、side（LONG/SHORT）、entry、stop、tp1、tp2、
+    equity_usdt（默认 5.0）。返回按 5U 规则算出的数量、名义价值、
+    杠杆、RR，或拒绝原因。非白名单币直接返回 paper_only。
+    """
+    preview = _build_order_preview(payload or {})
+    return {"dry_run": True, "executed": False, "sent_to_binance": False,
+            "live_trading": _live_trading_status()["live_trading"],
+            "preview": preview if preview.get("ok") else None,
+            "reason": preview.get("reason") if not preview.get("ok")
+                      else "演练通过：只返回预览，未发给币安，未记仓",
+            **({"ok": preview["ok"]} if not preview.get("ok") else {})}
+
+
+@app.post("/trade/live")
+def trade_live(payload: dict = Body(...)) -> dict[str, Any]:
+    """实盘下单入口：默认被挡住。
+
+    只有同时满足才真发单：LIVE_TRADING=true 且 DRY_RUN=false 且
+    币安 Key 齐全，且入参里明确传了信号确认——做多需
+    btc_cooperates=true 且 eligible_to_open=true；做空需
+    short_trend_aligned=true 且 eligible_to_open=true。
+    缺确认、缺开关、缺 Key、DRY_RUN=true 时一律只返回预览/拒绝，
+    绝不发单。非白名单币永远只记模拟。
+    """
+    payload = payload or {}
+    side = str(payload.get("side") or "LONG").strip().upper()
+    if payload.get("eligible_to_open") is not True:
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False,
+                "reason": "缺少信号确认：需传 eligible_to_open=true（统一信号里"
+                          "该币可开单），否则不开实盘单"}
+    if side in ("LONG", "BUY") and payload.get("btc_cooperates") is not True:
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False,
+                "reason": "做多需 BTC 配合（btc_cooperates=true），否则不开实盘单"}
+    if side in ("SHORT", "SELL") and payload.get("short_trend_aligned") is not True:
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False,
+                "reason": "做空需趋势同向确认（short_trend_aligned=true），"
+                          "否则不开实盘单"}
+    return execute_live_order(payload)
