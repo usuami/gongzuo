@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.3.0**。三路信号源：AVE BSC 热榜（MemeRadar 等价源）、币安公开 K 线（BTC/ETH 趋势）、Telegram 频道四哥AI监控（@binanceai888）。
+当前版本：**v1.3.2**。三路信号源：AVE BSC 热榜（MemeRadar 等价源）、币安公开 K 线（BTC/ETH 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。
 
 ## 512 MB 版改了什么
 
@@ -11,7 +11,7 @@
 | 原来 | 512 MB 版 |
 |---|---|
 | 本地 `ave.py` 脚本调 AVE 热榜 | 直调 `GET https://prod.ave-api.com/v2/tokens/trending?chain=bsc&current_page=1&page_size=100`，请求头 `X-API-KEY` 只从环境变量 `AVE_API_KEY` 取 |
-| 本地 Node 启动 Trend Workbench 查 K 线 | 直调币安公开 K 线 `GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100`（同理 4h、ETHUSDT），无需 Key；若该域名被地区限制（451，Render 默认美国区常见），自动改调币安官方公开数据端点 `data-api.binance.vision`（同一接口、同一参数），实测可用 |
+| 本地 Node 启动 Trend Workbench 查 K 线 | 优先级：币安 `GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100`（主）→ 币安 vision `GET https://data-api.binance.vision/api/v3/klines`（备）→ OKX 公开 K 线 `GET https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1H&limit=100`（同理 4H、ETH-USDT）→ Kraken 公开 OHLC `GET https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60`（同理 240、ETHUSD），均无需 Key；按顺序逐个尝试，第一个成功即用 |
 | Telegram 频道信号 | 直调公开网页 `https://t.me/s/binanceai888`，无需登录、无需 Bot API、无需 token，只做过滤/否决和共振 |
 
 `requirements.txt` 只有三行：`fastapi`、`uvicorn`、`requests`。没有大包、没有后台线程、没有大内存缓存，每次请求现拉现算、用完即丢，单 worker 运行。
@@ -23,12 +23,17 @@
    再过 AlphaTrader 二筛：5 分钟涨幅为正、1 小时不跌、买卖税各 ≤ 5%、5 分钟成交持续活跃。
    Meme 现货只做多、永远无杠杆。
    **没设 `AVE_API_KEY` 时这路跳过**，记入 `errors` / `skipped`，服务继续跑另外两路，不会因此失败，也不会去索要密钥。
-2. **BTC / ETH 趋势：币安公开 K 线（替代 Trend Workbench）**
+2. **BTC / ETH 趋势：币安公开 K 线（主）> OKX 公开 K 线 > Kraken 公开 OHLC（备，替代 Trend Workbench）**
    BTC 配合 = 1 小时最近收盘价高于 20 根前收盘价，且 4 小时最近收盘价不低于 20 根前收盘价；
    否则 BTC 不配合，Meme 新多单全部不开。两个收盘价都写在 `/signals` 返回的 `trend.btc.h1` / `h4` 里。
-   地区限制：`api.binance.com` 在部分地区会返回 451，代码被挡时自动改调币安官方公开数据端点
-   `data-api.binance.vision`，实际用的是哪一路写在 `/signals` 返回的 `trend.endpoint_used` 里。
-   币安 K 线查不到 BSC 土狗，只负责 BTC / ETH 趋势，不用它搜 Meme 合约或中文名。
+   优先级 v1.3.2：1) `api.binance.com`，2) `data-api.binance.vision`，3) OKX，4) Kraken，
+   按顺序逐个尝试，第一个成功即用，实际用的是哪一路写在 `/signals` 返回的 `trend.endpoint_used` 里。
+   币安放第一是因为下单在币安，价格与币安一致；OKX/Kraken 只是币安在 Render 上
+   被地区限制时的兜底：`api.binance.com` 在 Render 上常返回 451 地区限制，
+   `data-api.binance.vision` 在 2026-12-07 线上实测返回 418 I'm a teapot，两路都可能被挡，
+   挡住时自动往后走 OKX/Kraken，不会让 BTC 趋势直接变未知。
+   OKX 返回最新在前、Kraken 返回已按时间正序、币安返回已按时间正序，代码统一按时间正序取收盘价，配合规则不变。
+   OKX K 线查不到 BSC 土狗，只负责 BTC / ETH 趋势，不用它搜 Meme 合约或中文名。
    请求失败时跳过这步、记入 `errors`，此时 BTC 趋势未知，Meme 新单按保守规则不开。
 3. **Telegram 频道：四哥AI监控（@binanceai888，公开频道）**
    直调公开网页 `https://t.me/s/binanceai888`，无需登录、无需 Bot API、无需 token。
@@ -117,7 +122,7 @@ Render 建一个 **Web Service**，选 **512 MB** 实例，Python 环境，单�
 512 MB 上能跑什么、跳过什么：
 
 - **Telegram**：公开网页，Render 上直接拉，无需登录、无需 token。
-- **BTC / ETH 趋势**：币安公开 K 线，Render 上直接拉，无需 Key、无需 Node。
+- **BTC / ETH 趋势**：币安公开 K 线（主）> 币安 vision > OKX 公开 K 线 > Kraken 公开 OHLC，Render 上按顺序逐个尝试，无需 Key、无需 Node。
 - **Meme（AVE）**：需要用户自己在 Render 环境变量里设 `AVE_API_KEY` 才跑；不设就跳过并记入 `errors` / `skipped`，服务照常启动、照常返回另外两路的结果。
 - 内存：无大缓存、无后台线程，单 worker，512 MB 足够；不要把 worker 数调大。
 

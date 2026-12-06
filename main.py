@@ -10,10 +10,18 @@ render-signal-service — 三路信号统一服务（512 MB Render 版，纯 Pyt
      请求头 X-API-KEY 取自环境变量 AVE_API_KEY（用户自己在 Render 上设）。
      没设 AVE_API_KEY 时该路跳过、记入 errors/skipped，服务继续跑另外两路。
      本代码绝不读取、不复制、不嵌入任何已有的 AVE Key。
-  2. Trend Workbench 替代：币安公开 K 线接口，无需 Key
-     GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100
-     同理 interval=4h，以及 ETHUSDT 备用。
-     BTC 配合 = 1h 最近收盘价高于 20 根前收盘价，且 4h 最近收盘价不低于 20 根前收盘价。
+  2. Trend Workbench 替代：币安公开 K 线（主）> OKX 公开 K 线 > Kraken 公开 OHLC（备），无需 Key
+     币安主路：GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100
+     币安备路：GET https://data-api.binance.vision/api/v3/klines（同参数）
+     OKX：GET https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1H&limit=100
+     同理 bar=4H，以及 ETH-USDT。OKX 返回最新在前，需倒序取收盘价。
+     Kraken：GET https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60
+     （同理 interval=240、ETHUSD），返回已按时间正序，取最后 100 根收盘价。
+     优先级 v1.3.2：币安 api.binance.com > 币安 data-api.binance.vision > OKX > Kraken，
+     按顺序逐个尝试，第一个成功即用，实际用的是哪一路写在 trend.endpoint_used 里。
+     币安放第一是因为下单在币安，价格与币安一致；OKX/Kraken 只是币安在 Render 上
+     被地区限制（api.binance.com 常返回 451，data-api.binance.vision 在 2026-12-07
+     实测返回 418 I'm a teapot）时的兜底。
   3. Telegram 频道：四哥AI监控（@binanceai888）公开网页，无需登录、无需 Bot API、无需 token
      GET https://t.me/s/binanceai888
      帖子只给现价、涨幅、持仓、资金费率、RSI 和信号行（观望 / 派发做空 /
@@ -75,9 +83,13 @@ TELEGRAM_HEADERS = {
 TELEGRAM_MAX_POSTS = 20
 
 BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
-# 备用：币安官方公开数据端点，同一接口、同一参数。api.binance.com 在
-# 某些地区（包括 Render 默认美国区）会返回 451 被挡，备用端点通常可通。
-BINANCE_KLINES_FALLBACK_URL = "https://data-api.binance.vision/api/v3/klines"
+# 币安备路：data-api.binance.vision，同参数。v1.3.2 起币安重新排第一，
+# api.binance.com 在 Render 上常返回 451，vision 在 2026-12-07 实测
+# 返回 418 I'm a teapot，两路都可能被挡，挡住时自动往后走 OKX/Kraken。
+BINANCE_VISION_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
+# Kraken 公开 OHLC，无需 Key。OKX 不通时改调 Kraken。
+KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
 AVE_TRENDING_URL = "https://prod.ave-api.com/v2/tokens/trending"
 
 LEDGER_PATH = os.environ.get(
@@ -388,18 +400,23 @@ def fetch_ave_trending() -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- 信号源 3：币安公开 K 线（替代 Trend Workbench）
+# ---------------------------------------------------------------- 信号源 3：币安 K 线（主）> OKX K 线 > Kraken OHLC（备）
 def fetch_trend() -> dict[str, Any]:
-    """直调币安公开 K 线，查 BTC/ETH 的 1h/4h，算 BTC 是否配合。
+    """直调币安公开 K 线查 BTC/ETH 的 1h/4h，算 BTC 是否配合。
 
-    无需 Key、无 Node、无本地服务。先调 api.binance.com，若被地区限制
-    （451/403，Render 默认美国区常见）则改调币安官方公开数据端点
-    data-api.binance.vision（同一接口、同一参数）。
-    两路都失败才跳过这步、记入 error，不停服务；此时 btc_cooperates
+    无需 Key、无 Node、无本地服务。优先级 v1.3.2：
+    1) api.binance.com/api/v3/klines，2) data-api.binance.vision/api/v3/klines，
+    3) OKX 公开 K 线，4) Kraken 公开 OHLC。按顺序逐个尝试，第一个
+    成功即用，实际用的是哪一路写在 trend.endpoint_used 里。币安放第一
+    是因为下单在币安，价格与币安一致；OKX/Kraken 是币安在 Render 上
+    被地区限制（451 / 418）时的兜底。
+    四路都失败才跳过这步、记入 error，不停服务；此时 btc_cooperates
     为 None，Meme 新单按保守规则不开。
+    BTC 配合规则不变：1h 最近收盘价高于 20 根前收盘价，且 4h 最近
+    收盘价不低于 20 根前收盘价。
     """
     out: dict[str, Any] = {
-        "source": "binance-klines",
+        "source": "trend-klines",
         "ok": False,
         "btc_cooperates": None,
         "btc": {},
@@ -407,33 +424,99 @@ def fetch_trend() -> dict[str, Any]:
         "error": None,
     }
 
+    # OKX instId / Kraken pair 对照；Kraken interval 以分钟计。
+    _MAP = {
+        "BTCUSDT": {"okx": "BTC-USDT", "kraken": "XBTUSD"},
+        "ETHUSDT": {"okx": "ETH-USDT", "kraken": "ETHUSD"},
+    }
+    _BAR = {"1h": {"okx": "1H", "kraken": "60"},
+            "4h": {"okx": "4H", "kraken": "240"}}
+
     def closes(symbol: str, interval: str) -> list[float]:
-        # 先调 api.binance.com，被 451/403 挡住时改调官方公开数据端点。
+        # 按优先级逐个尝试：1) 币安 api.binance.com，2) 币安 vision，
+        # 3) OKX，4) Kraken。第一个成功（>= 21 根收盘价）即返回，
+        # 并把实际用的接口写进 out["endpoint_used"]。
         last_err: Optional[Exception] = None
-        for url in (BINANCE_KLINES_URL, BINANCE_KLINES_FALLBACK_URL):
+
+        # 1) + 2) 币安两路：K 线已按时间正序，收盘价在每根第 5 列。
+        for base_url, label in (
+                (BINANCE_KLINES_URL, "币安"),
+                (BINANCE_VISION_KLINES_URL, "币安 vision")):
             try:
                 resp = requests.get(
-                    url,
-                    params={"symbol": symbol, "interval": interval, "limit": 100},
+                    base_url,
+                    params={"symbol": symbol,
+                            "interval": interval, "limit": 100},
                     timeout=15,
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                result: list[float] = []
                 if isinstance(data, list):
-                    for row in data:
-                        if isinstance(row, (list, tuple)) and len(row) >= 5:
-                            c = _f(row[4])
-                            if c is not None:
-                                result.append(c)
-                if len(result) >= 21:
-                    out["endpoint_used"] = url
-                    return result
-                last_err = ValueError(f"{url} 返回 K 线不足 21 根（{len(result)} 根）")
+                    result = [_f(row[4]) for row in data
+                              if isinstance(row, (list, tuple)) and len(row) >= 5]
+                    result = [c for c in result if c is not None]
+                    if len(result) >= 21:
+                        out["endpoint_used"] = base_url
+                        return result
+                    last_err = ValueError(
+                        f"{label} 返回 K 线不足 21 根（{len(result)} 根）")
+                else:
+                    last_err = ValueError(f"{label} 返回异常：{str(data)[:200]}")
             except Exception as e:
                 last_err = e
-                continue
-        raise RuntimeError(f"两路币安 K 线都失败：{last_err}")
+
+        # 3) OKX：返回最新在前，倒序后按时间正序取收盘价（每根第 5 列）。
+        try:
+            resp = requests.get(
+                OKX_CANDLES_URL,
+                params={"instId": _MAP[symbol]["okx"],
+                        "bar": _BAR[interval]["okx"], "limit": 100},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and data.get("code") == "0" \
+                    and isinstance(data.get("data"), list):
+                result = [_f(row[4]) for row in reversed(data["data"])
+                          if isinstance(row, (list, tuple)) and len(row) >= 5]
+                result = [c for c in result if c is not None]
+                if len(result) >= 21:
+                    out["endpoint_used"] = OKX_CANDLES_URL
+                    return result
+                last_err = ValueError(
+                    f"OKX 返回 K 线不足 21 根（{len(result)} 根）")
+            else:
+                last_err = ValueError(f"OKX 返回异常：{str(data)[:200]}")
+        except Exception as e:
+            last_err = e
+
+        # 4) Kraken：返回已按时间正序，取最后 100 根收盘价（每根第 5 列）。
+        try:
+            resp = requests.get(
+                KRAKEN_OHLC_URL,
+                params={"pair": _MAP[symbol]["kraken"],
+                        "interval": _BAR[interval]["kraken"]},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and not data.get("error") \
+                    and isinstance(data.get("result"), dict):
+                rows = next((v for v in data["result"].values()
+                             if isinstance(v, list)), [])
+                result = [_f(row[4]) for row in rows[-100:]
+                          if isinstance(row, (list, tuple)) and len(row) >= 5]
+                result = [c for c in result if c is not None]
+                if len(result) >= 21:
+                    out["endpoint_used"] = KRAKEN_OHLC_URL
+                    return result
+                last_err = ValueError(
+                    f"Kraken 返回 K 线不足 21 根（{len(result)} 根）")
+            else:
+                last_err = ValueError(f"Kraken 返回异常：{str(data)[:200]}")
+        except Exception as e:
+            last_err = e
+        raise RuntimeError(f"四路 K 线都失败：{last_err}")
 
     try:
         for symbol, key in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
@@ -461,7 +544,7 @@ def fetch_trend() -> dict[str, Any]:
             out["btc_cooperates"] = bool(h1_up and h4_not_down)
         out["ok"] = True
     except Exception as e:
-        out["error"] = f"Binance klines fetch failed: {e}"
+        out["error"] = f"trend klines fetch failed: {e}"
     return out
 
 
@@ -525,11 +608,11 @@ def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
         t = trend.get(key) or {}
         if t.get("aligned") and t.get("direction"):
             sym = t["symbol"]
-            add(sym, "trend-binance-klines",
+            add(sym, "trend-klines",
                 {"direction": t["direction"],
                  "price": (t.get("h1") or {}).get("last")},
                 True, 50,
-                f"币安 K 线：1h 与 4h 同向{t['direction']}，"
+                f"K 线：1h 与 4h 同向{t['direction']}，"
                 "止损/止盈按摆动高低点定，RR >= 1:2 才开")
     for item in unified.values():
             tg = tg_by_symbol.get(item["symbol"])
@@ -578,7 +661,7 @@ def unify(ave: dict, trend: dict, tg: dict) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="render-signal-service", version="1.3.0")
+app = FastAPI(title="render-signal-service", version="1.3.2")
 
 
 @app.get("/health")
@@ -587,7 +670,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.3.0",
+        "version": "1.3.2",
         "paper_only": live["paper_only"],
         "live_trading": live["live_trading"],
         "live_trading_reason": live["reason"],
