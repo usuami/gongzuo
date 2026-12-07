@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.9.0**。只使用 OKX 在线 USDT 线性永续合约作为动态币池和 K 线来源；不请求 Binance 行情、不提供 Binance 账户/手续费入口。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.9.1**。只使用 OKX 在线 USDT 线性永续合约作为动态币池和 K 线来源；不请求 Binance 行情、不提供 Binance 账户/手续费入口。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -312,3 +312,13 @@ Worker（如套餐支持）只调用受令牌保护的 `/paper/engine/run`。
 - 实盘仓位和保护单由 OKX 管理，`/paper` 页面的模拟平仓引擎不管它们。
 - 币安 Key 不再使用，可以从 Render 删掉。
 - 逐信号的 `id` 去重写在数据库里；Render 免费版 `/tmp` 重启会清空，重启后同一 id 在 5 分钟内重推理论上可能重复下单，但 OKX 有持仓检查兜底。
+
+
+## v1.9.1：网页实盘入口 + OKX 手续费 + 可选 AI 额度
+
+- **网页实盘入口**：看板新增「实盘入口（OKX）」面板，填管理令牌后可一键开启/关闭实盘（`POST /live/switch`）。开启要求 Render 已配齐 `OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE`；Key 永远只放环境变量，不在网页输入。不再需要 `LIVE_TRADING` 环境变量（设了只作初始值），环境变量 `DRY_RUN=true` 仍可强制只演练。
+- **管理令牌**：环境变量 `NEXUS_ADMIN_TOKEN`（兼容 `ADMIN_TOKEN`），开关和改额度都要它。
+- **AI 可控金额**：看板「AI 可用资金」新增 5/10/15/20/50/100 U 快捷按钮，也可输入任意额度（0.01–100000）。下单时取「该额度」与「OKX 可用 USDT」的较小值，仓位仍按 1% 风险、5x 杠杆上限计算。
+- **OKX 手续费**：用 `/api/v5/account/trade-fee` 取账户真实 taker/maker 费率（缓存 10 分钟）算往返手续费；`GET /fees?symbol=BTCUSDT` 可查看。没配 Key 时退回 0.05% 假设值并标明。实盘成交后返回真实开仓手续费 `entry_fee_usdt`。
+- 删除不再使用的 `fee_engine.py`（币安手续费），币安环境变量可全部删除。
+- 开关和额度保存在 `NEXUS_SETTINGS_PATH`；Render 免费版重启会丢，丢后回到环境变量 `AI_CAPITAL_USDT` 的值且实盘关闭。需要长期记住，请挂持久磁盘。

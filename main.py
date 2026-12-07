@@ -127,6 +127,29 @@ try:
         _AI_CAPITAL_USDT = _saved_capital
 except (OSError, ValueError, TypeError, AttributeError):
     pass
+_LIVE_ENABLED = _env_bool("LIVE_TRADING", False) if "_env_bool" in globals() else \
+    os.environ.get("LIVE_TRADING", "").strip().lower() in ("1", "true", "yes", "on")
+try:
+    _saved_live = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8")).get("live_enabled")
+    if isinstance(_saved_live, bool):
+        _LIVE_ENABLED = _saved_live
+except (OSError, ValueError):
+    pass
+
+
+def _save_settings() -> bool:
+    try:
+        AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AI_SETTINGS_PATH.write_text(json.dumps({"ai_capital_usdt": _AI_CAPITAL_USDT,
+                                                "live_enabled": _LIVE_ENABLED}), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _admin_token() -> str:
+    return os.environ.get("NEXUS_ADMIN_TOKEN") or os.environ.get("ADMIN_TOKEN") or ""
+
 
 # Telegram 过滤线（2026-12-07 用户确认：TG 只做过滤/否决和共振）
 TG_FUNDING_MAX_ABS = 0.001
@@ -371,17 +394,17 @@ def _live_trading_status() -> dict[str, Any]:
     OKX_DEMO=true 时走 OKX 模拟盘环境（x-simulated-trading），用于联调。
     本服务不实现提现。
     """
-    requested = _env_bool("LIVE_TRADING", False)
-    dry_run = _dry_run_enabled()
+    requested = _LIVE_ENABLED
+    dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
     k, sec, pw = _okx_creds()
     base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
             "okx_demo": _env_bool("OKX_DEMO", False), "live_trading_hard_locked": False}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
-                "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
+                "reason": "实盘开关未开启，只做模拟"}
     if dry_run:
         return {**base, "live_trading": False, "paper_only": True,
-                "reason": "DRY_RUN=true（默认），只演练；真下单需把 DRY_RUN 设为 false"}
+                "reason": "环境变量 DRY_RUN=true，强制只演练；删掉它或设为 false 才能真下单"}
     if not (k and sec and pw):
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE 未齐全，仍按模拟跑"}
@@ -561,12 +584,13 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
         if not _okx_ok(od):
             return fail("开仓下单被 OKX 拒绝：" + _okx_err(od), sent=True)
         ord_id = od["data"][0].get("ordId")
-        filled, avg_px = 0.0, float(preview["entry"])
+        filled, avg_px, fee_paid = 0.0, float(preview["entry"]), 0.0
         for _ in range(6):
             q = _okx_call("GET", "/api/v5/trade/order", {"instId": inst, "ordId": ord_id})
             if q.get("code") == "0" and q.get("data"):
                 filled = float(q["data"][0].get("accFillSz") or 0)
                 avg_px = float(q["data"][0].get("avgPx") or avg_px)
+                fee_paid = abs(float(q["data"][0].get("fee") or 0))
                 if q["data"][0].get("state") in ("filled", "canceled"):
                     break
             time.sleep(0.5)
@@ -598,7 +622,7 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
                         ord_id=ord_id)
         return {"executed": True, "sent_to_exchange": True, "live_trading": True,
                 "exchange": "OKX", "instId": inst, "side": preview["side"], "ord_id": ord_id,
-                "filled_contracts": filled, "avg_fill_price": avg_px, "leverage": lever,
+                "filled_contracts": filled, "avg_fill_price": avg_px, "entry_fee_usdt": fee_paid, "leverage": lever,
                 "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
                 "algo_ids": algo_ids, "okx_demo": _env_bool("OKX_DEMO", False),
                 "reason": "实盘已开仓并挂好止损/止盈"}
@@ -909,7 +933,7 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.9.0")
+app = FastAPI(title="NEXUS QUANT", version="1.9.1")
 
 
 # ---------------------------------------------------------------- v1.8.3 修复
@@ -960,7 +984,7 @@ def dashboard_page():
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
-    return {"ok": True, "version": "1.9.0", "mode": "paper",
+    return {"ok": True, "version": "1.9.1", "mode": "paper",
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
             "paper_db_persistent": _db_persistent(), "paper_db_path": PAPER_DB_PATH,
@@ -969,16 +993,17 @@ def health() -> dict[str, Any]:
 
 @app.get("/settings")
 def get_settings() -> dict[str, Any]:
-    return {"ai_capital_usdt": _AI_CAPITAL_USDT,
+    return {"ai_capital_usdt": _AI_CAPITAL_USDT, "live_enabled": _LIVE_ENABLED,
+            "capital_presets": [5, 10, 15, 20, 50, 100],
             "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 8)}
 
 
 @app.post("/settings")
 def set_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
     global _AI_CAPITAL_USDT
-    token = os.environ.get("ADMIN_TOKEN", "")
+    token = _admin_token()
     if not token:
-        return JSONResponse(status_code=503, content={"ok": False, "reason": "ADMIN_TOKEN 未配置"})
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
     if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
         return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
     try:
@@ -988,12 +1013,7 @@ def set_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Heade
     if not (0.01 <= value <= 100000):
         return JSONResponse(status_code=400, content={"ok": False, "reason": "额度范围 0.01 至 100000"})
     _AI_CAPITAL_USDT = value
-    persisted = True
-    try:
-        AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        AI_SETTINGS_PATH.write_text(json.dumps({"ai_capital_usdt": value}), encoding="utf-8")
-    except OSError:
-        persisted = False
+    persisted = _save_settings()
     return {"ok": True, "persisted": persisted, "ai_capital_usdt": value}
 
 
@@ -1220,14 +1240,13 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     preview = _build_order_preview(order_payload)
     if not preview.get("ok"):
         return {"ok": False, "reason": preview.get("reason")}
-    # Paper fee model is explicit and deterministic; do not call private Binance
-    # account endpoints for a paper-only OKX simulation.
-    paper_taker_rate = 0.0005
-    paper_fee = float(preview["notional_usdt"]) * paper_taker_rate * 2
+    fr = okx_fee_rates(symbol)
+    taker = float(fr["taker"])
+    fee_total = float(preview["notional_usdt"]) * taker * 2
     fee_estimate = {"symbol": symbol, "notional_usdt": preview["notional_usdt"],
-                    "taker_rate": paper_taker_rate, "actual_account_rate": False,
-                    "fee_source": "paper simulation assumption (0.05% each side)",
-                    "round_trip_fee_estimate_usdt": round(paper_fee, 8),
+                    "taker_rate": taker, "maker_rate": fr.get("maker"),
+                    "actual_account_rate": fr["actual_account_rate"], "fee_source": fr["fee_source"],
+                    "round_trip_fee_estimate_usdt": round(fee_total, 8),
                     "excludes": ["funding", "slippage", "liquidation fees"]}
     return {"ok": True, "preview": preview, "swing": swing,
             "fee_estimate_usdt": fee_estimate["round_trip_fee_estimate_usdt"],
@@ -1397,3 +1416,62 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
             "sent_to_exchange": bool(live_result.get("sent_to_exchange")),
             "executed": bool(live_result.get("executed")),
             "reason": live_result.get("reason"), "live_result": live_result, **record}
+
+
+@app.post("/live/switch")
+def live_switch(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """实盘开关入口：{"enabled": true/false}。需要管理令牌；开启还要求 OKX Key 已配置。"""
+    global _LIVE_ENABLED
+    token = _admin_token()
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    enabled = (payload or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "enabled 必须是 true/false"})
+    if enabled and not all(_okx_creds()):
+        return JSONResponse(status_code=400, content={"ok": False,
+                            "reason": "Render 里还没配齐 OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE"})
+    _LIVE_ENABLED = enabled
+    persisted = _save_settings()
+    return {"ok": True, "persisted": persisted, "live_enabled": _LIVE_ENABLED,
+            "status": _live_trading_status()}
+
+
+# ---------------------------------------------------------------- OKX 手续费
+_FEE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_FALLBACK_TAKER = 0.0005
+
+
+def okx_fee_rates(symbol: str) -> dict[str, Any]:
+    """OKX 账户真实费率（/api/v5/account/trade-fee，按 instFamily 取，缓存 10 分钟）。
+    没配 Key 或查询失败时退回 0.05% 假设，并在 fee_source 里明说。"""
+    sym = market_router.normalize_symbol(symbol)
+    fam = sym[:-4] + "-USDT" if sym.endswith("USDT") else sym
+    now = time.time()
+    hit = _FEE_CACHE.get(fam)
+    if hit and now - hit[0] < 600:
+        return hit[1]
+    fallback = {"taker": _FALLBACK_TAKER, "maker": _FALLBACK_TAKER * 0.4, "actual_account_rate": False,
+                "fee_source": "假设值 0.05%（未取到 OKX 账户真实费率）"}
+    if not all(_okx_creds()):
+        return fallback
+    try:
+        r = _okx_call("GET", "/api/v5/account/trade-fee", {"instType": "SWAP", "instFamily": fam})
+        d = r["data"][0]
+        out = {"taker": abs(float(d["taker"])), "maker": abs(float(d["maker"])),
+               "fee_level": d.get("level"), "actual_account_rate": True,
+               "fee_source": "OKX 账户真实费率（trade-fee 接口）"}
+        _FEE_CACHE[fam] = (now, out)
+        return out
+    except Exception:
+        return fallback
+
+
+@app.get("/fees")
+def fees(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    try:
+        return {"symbol": market_router.normalize_symbol(symbol), **okx_fee_rates(symbol)}
+    except Exception as exc:
+        return {"symbol": symbol, "error": str(exc)}
