@@ -80,7 +80,7 @@ from typing import Any, Optional
 import requests
 import market_router
 from fastapi import Body, FastAPI, Header, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -981,6 +981,12 @@ def dashboard_page():
     return HTMLResponse(f.read_text(encoding="utf-8"))
 
 
+@app.head("/")
+def head_root():
+    """UptimeRobot 默认用 HEAD 检查，GET 路由本身不回 HEAD 会 405；显式回 200 空体。"""
+    return Response(status_code=200)
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
@@ -989,6 +995,12 @@ def health() -> dict[str, Any]:
             "paper_engine": dict(_ENGINE_STATE),
             "paper_db_persistent": _db_persistent(), "paper_db_path": PAPER_DB_PATH,
             "checked_at": _now_iso()}
+
+
+@app.head("/health")
+def head_health():
+    """同上，供监控 HEAD 检查 /health 用。"""
+    return Response(status_code=200)
 
 
 @app.get("/settings")

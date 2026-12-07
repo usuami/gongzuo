@@ -118,10 +118,6 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 def hold_session() -> None:
     """工作台 90 秒没窗口就自动退出，所以重启后要挂一个 session 占住，
     否则它很快又会自己退出，下一轮又得重启。用 curl 长连接挂 3600 秒，
@@ -139,3 +135,7 @@ def hold_session() -> None:
         log("已挂 session 占住工作台（3600 秒）")
     except Exception as e:
         log(f"挂 session 失败（{type(e).__name__}: {e}），工作台可能 90 秒后退出，下轮再拉起")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
