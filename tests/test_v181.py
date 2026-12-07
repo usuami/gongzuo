@@ -18,10 +18,10 @@ class V181Tests(unittest.TestCase):
         finally: market_router.instrument_size_rules=old
     def test_live_order_is_hard_locked(self):
         result=main.execute_live_order({'symbol':'BTCUSDT'})
-        self.assertFalse(result['executed']); self.assertFalse(result['sent_to_binance'])
+        self.assertFalse(result['executed']); self.assertFalse(result['sent_to_exchange'])
     def test_dynamic_trend_accepts_arbitrary_market(self):
         old=market_router.routed_candles
-        rows=[{'close':100+i*0.1,'source':'MOCK_OKX'} for i in range(100)]
+        rows=[{'close':100+i*0.1,'source':'OKX'} for i in range(100)]
         market_router.routed_candles=lambda s, interval, limit: rows
         try:
             result=main.fetch_trend(['PEPEUSDT'])
