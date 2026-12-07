@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.4.0**。两路信号源：币安公开 K 线（BTC/ETH 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。
+当前版本：**v1.5.0**。两路信号源：币安公开 K 线（BTC/ETH 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -101,6 +101,58 @@ v1.4.0 把 MemeRadar / AVE BSC 热榜那路整个移除了：不拉 AVE 热榜�
 | `GET /paper` | 只读当前模拟盘账本 `paper-trading-5u.md` 的状态（Render 上账本不存在则返回空仓） |
 | `POST /trade/dry-run` | 演练下单，只算预览，不发单 |
 | `POST /trade/live` | 实盘下单入口，默认被挡住（见上） |
+| `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.5.0），密钥认证，默认纸面模式 |
+| `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.5.0，见下） |
+
+## Webhook 直推（v1.5.0，本地工作台 → Render，不经 Telegram）
+
+本地工作台出信号后，不用等 Render 每分钟去拉 K 线、也不用经过 TG 频道，
+直接推给 Render。推送器在 `local-sender/` 里（`sender.py` + `README.md`，
+用法见那个目录的说明），每轮查本地工作台 `http://127.0.0.1:43127` 的
+BTC/ETH 1h/4h K 线，1h 与 4h 同向、且价格刚突破最近 20 根摆动高/低点时才推。
+
+推送格式（JSON，密钥只放请求头，不进请求体）：
+
+```json
+{"symbol": "BTCUSDT", "direction": "long", "price": 47096.6,
+ "source": "trend-workbench", "ts": "2026-12-07T11:40:00Z",
+ "id": "tw-btcusdt-long-493123"}
+```
+
+请求头二选一：`X-Webhook-Secret: <密钥>` 或
+`Authorization: Bearer <密钥>`。
+
+Render 端收到后依次校验：
+
+1. 密钥：Render 环境变量 `SIGNAL_WEBHOOK_SECRET` 没设 → 端点关闭，返回 503；
+   密钥不对或没给 → 401。比较用 `hmac.compare_digest`。
+2. 字段：只接受 BTCUSDT / ETHUSDT，`source` 须为 `trend-workbench`，
+   `direction` 只接受 long/short，`price` 须大于 0，缺 `id` 返回 400。
+3. 去重：同一 `id` 1 小时内重复推送返回 `duplicate: true`，不重新下单。
+4. 新鲜度：`ts` 超过 5 分钟视为过期，返回 400。
+5. 趋势与止损：先拉同一批 K 线（跟 `/signals` 同源），BTC 不配合做多不开、
+   趋势不同向不开；止损按最近 20 根摆动高低点定，TP1 = 1R、TP2 = 2R（RR = 1:2）；
+   再走同一套守卫：RR < 1:2 不开、名义价值 < 5 USDT 不开、杠杆 > 5x 不开、
+   已有 1 个实盘仓不开。手续费按币安 VIP0 吃单进出合计 0.10% 名义价值估算，
+   记在返回的 `fee_estimate_usdt` 里。
+6. 模式：默认纸面模式（`LIVE_TRADING=false` 或 `DRY_RUN=true`）只记录候选，
+   返回 `mode: "paper"`，不发真单；候选显示在 `GET /signals` 的 `webhook`
+   字段里（`webhook.candidates`，最多 20 条）。实盘开启时才走已有的
+   `execute_live_order()`，不另开下单路径。
+
+### 密钥怎么设（用户自己操作，绝不要发在聊天里、不要写进代码）
+
+密钥叫 `SIGNAL_WEBHOOK_SECRET`，**Render 和本地要设成同一个值**：
+
+- Render：Render 后台 → Web Service → Environment → Add Environment Variable，
+  Key 填 `SIGNAL_WEBHOOK_SECRET`，Value 填你自己定的一个长随机字符串
+  （32 位以上的字母数字组合）。
+- 本地：运行 `local-sender/sender.py` 前在终端里
+  `export SIGNAL_WEBHOOK_SECRET='你自己定的那个长随机字符串'`，
+  不要写进任何文件、不要提交到 GitHub。
+
+没设密钥时 Render 端 `/webhook/signal` 直接返回 503，本地推送器直接退出，
+两边都不会发信号、不会下单。
 
 ## 本地运行
 
@@ -139,6 +191,7 @@ Render 建一个 **Web Service**，选 **512 MB** 实例，Python 环境，单�
 |---|---|---|
 | `LIVE_TRADING` | 否，默认 `false` | 保持 `false` 就是只做模拟；改 `true` 还要同时把 `DRY_RUN` 设 `false` 并填币安 Key 才真发单，见上面实盘下单说明 |
 | `DRY_RUN` | 否，默认 `true` | `true` 时只演练、不发单；只有用户自己决定下真单时才设为 `false` |
+| `SIGNAL_WEBHOOK_SECRET` | 否，未设则 webhook 关闭 | v1.5.0 本地直推的共享密钥，Render 和本地设成同一个长随机字符串；绝不要发在聊天里、不要写进代码 |
 | `BINANCE_API_KEY` | 否 | 只有用户自己决定开启实盘时才需要；默认不需要 |
 | `BINANCE_API_SECRET` | 否 | 同上；只开合约权限、禁止提现、绑定 Render 出口 IP 白名单 |
 | `PAPER_LEDGER` | 否 | 模拟盘账本路径，Render 上默认不存在，`/paper` 返回空仓 |

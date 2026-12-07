@@ -4,6 +4,10 @@ render-signal-service — 两路信号统一服务（512 MB Render 版，纯 Pyt
 
 只做信号统一和模拟记录。默认只做模拟，不下真单。
 
+v1.5.0 新增：POST /webhook/signal，本地 Trend Workbench 直推信号给
+Render（不再经过 Telegram 中转下单）。认证用环境变量
+SIGNAL_WEBHOOK_SECRET（HMAC 常量时间比较），未设则端点关闭（503）。
+
 两路信号源（纯 Python 直调 HTTP，无 Node、无本地服务、无本地脚本）：
   （Meme/AVE 那路已在 v1.4.0 彻底移除，原因见下：BSC Meme 币不在币安合约
    上线，下不了单，所以不拉了；也不再需要 AVE_API_KEY 环境变量。）
@@ -56,7 +60,7 @@ render-signal-service — 两路信号统一服务（512 MB Render 版，纯 Pyt
     uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
 
 用法：uvicorn main:app --host 127.0.0.1 --port 8000
-端点：GET /health /signals /paper；POST /trade/dry-run /trade/live
+端点：GET /health /signals /paper；POST /trade/dry-run /trade/live /webhook/signal
 """
 
 import hashlib
@@ -66,12 +70,14 @@ import os
 import re
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import requests
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Header, Request
+from fastapi.responses import JSONResponse
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -123,6 +129,22 @@ RISK_PER_TRADE = 0.01  # 单笔风险 = 本金的 1%
 # 本进程内已开实盘仓（单 worker 内存记录，最多 1 个）。服务重启即清空，
 # 不是持久账本；真正的持仓以币安账户为准，下单前仍会再次校验。
 _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
+
+# ---------------------------------------------------------------- Webhook（v1.5.0）
+# 本地 Trend Workbench 直推信号给 Render，不再经过 Telegram 中转下单。
+# 认证：环境变量 SIGNAL_WEBHOOK_SECRET，请求头 X-Webhook-Secret 或
+# Authorization: Bearer <secret>，用 hmac.compare_digest 常量时间比较。
+# 未设该环境变量时端点直接关闭（503），绝不接受无密钥推送。
+# 密钥只从环境变量读，绝不写进代码、仓库、日志；日志里只记信号 id 和币种。
+WEBHOOK_ALLOWLIST = {"BTCUSDT", "ETHUSDT"}
+WEBHOOK_MAX_AGE_SECONDS = 300  # 信号时间戳超过 5 分钟视为过期
+WEBHOOK_DEDUP_SECONDS = 3600  # 同一 id 1 小时内重复推送只记一次
+WEBHOOK_FEE_RATE = 0.0010  # 币安 VIP0 吃单进出合计：0.05% + 0.05% = 0.10% 名义价值
+# 已见过的 webhook 信号 id -> 收到时间（秒）。只做 1 小时去重，服务重启即清空。
+_WEBHOOK_SEEN_IDS: dict[str, float] = {}
+# 最近接受的 webhook 候选（纸面模式也记），最多保留 20 条，供 /signals 展示。
+# 不是持久账本，服务重启即清空；真正的模拟仓以 5U 模拟盘账本为准。
+_WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -501,6 +523,11 @@ def fetch_telegram() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 信号源 2：币安 K 线（主）> OKX K 线 > Kraken OHLC（备）
+# 最近一次 fetch_trend() 拉到的完整收盘价（内部缓存，不进 /signals 返回体），
+# 供 webhook 校验时算近期摆动高低点用；与 /signals 用的是同一批 K 线。
+_LAST_TREND_CLOSES: dict[str, dict[str, list[float]]] = {}
+
+
 def fetch_trend() -> dict[str, Any]:
     """直调币安公开 K 线查 BTC/ETH 的 1h/4h，算 BTC 是否配合。
 
@@ -620,8 +647,11 @@ def fetch_trend() -> dict[str, Any]:
 
     try:
         for symbol, key in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
-            h1 = _trend_from_closes(closes(symbol, "1h"))
-            h4 = _trend_from_closes(closes(symbol, "4h"))
+            h1_closes = closes(symbol, "1h")
+            h4_closes = closes(symbol, "4h")
+            _LAST_TREND_CLOSES[symbol] = {"1h": h1_closes, "4h": h4_closes}
+            h1 = _trend_from_closes(h1_closes)
+            h4 = _trend_from_closes(h4_closes)
             aligned = h1["up"] is not None and h4["up"] is not None and h1["up"] == h4["up"]
             out[key] = {
                 "symbol": symbol,
@@ -748,7 +778,7 @@ def unify(trend: dict, tg: dict) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="render-signal-service", version="1.4.0")
+app = FastAPI(title="render-signal-service", version="1.5.0")
 
 
 @app.get("/health")
@@ -757,7 +787,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.4.0",
+        "version": "1.5.0",
         "paper_only": live["paper_only"],
         "live_trading": live["live_trading"],
         "live_trading_requested": live["live_trading_requested"],
@@ -801,6 +831,9 @@ def signals() -> dict[str, Any]:
         "telegram": {"channel": tg.get("channel"),
                      "candidates": tg.get("candidates"),
                      "blocked": tg.get("blocked")},
+        "webhook": {"source": "trend-workbench-direct",
+                    "candidates": list(_WEBHOOK_CANDIDATES),
+                    "count": len(_WEBHOOK_CANDIDATES)},
         "unified": result["unified"],
         "eligible_to_open": result["eligible"],
         "blocked": result["blocked"],
@@ -853,6 +886,136 @@ def paper() -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------- Webhook：本地 Trend Workbench 直推（v1.5.0）
+def _webhook_secret() -> Optional[str]:
+    """读 SIGNAL_WEBHOOK_SECRET；未设返回 None（端点关闭）。"""
+    v = os.environ.get("SIGNAL_WEBHOOK_SECRET")
+    return v if v else None
+
+
+def _check_webhook_auth(request: Request) -> Optional[dict[str, Any]]:
+    """校验 webhook 认证。返回 None 表示通过，否则返回要直接返回的错误体
+    （含 HTTP 状态码）。密钥比较用 hmac.compare_digest，防时序攻击。
+    接受请求头 X-Webhook-Secret，或 Authorization: Bearer <secret>。
+    """
+    secret = _webhook_secret()
+    if not secret:
+        return {"status_code": 503, "detail": "webhook 未开启：服务端未设置 "
+                "SIGNAL_WEBHOOK_SECRET，端点已关闭"}
+    presented = request.headers.get("x-webhook-secret") or ""
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        presented = auth[7:].strip()
+    if not presented or not hmac.compare_digest(presented, secret):
+        return {"status_code": 401, "detail": "webhook 认证失败：密钥不对或未提供"}
+    return None
+
+
+def _parse_webhook_ts(raw: Any) -> Optional[datetime]:
+    """解析 ISO 时间戳；解析失败返回 None。接受末尾 Z。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _swing_levels(symbol: str, direction: str, entry: float) -> dict[str, Any]:
+    """按近期摆动高低点算止损/止盈（用 fetch_trend 同一批 1h K 线）。
+
+    做多：止损 = 最近 20 根已收盘 K 线的最低收盘价（摆动低点）；
+    做空：止损 = 最近 20 根已收盘 K 线的最高收盘价（摆动高点）。
+    止盈按风险倍数定：TP1 = 1R，TP2 = 2R，RR 恒为 1:2。
+    止损价无效（做多止损 >= 入场价、做空止损 <= 入场价）时返回 ok=False。
+    """
+    closes = (_LAST_TREND_CLOSES.get(symbol) or {}).get("1h") or []
+    if len(closes) < 21:
+        return {"ok": False, "reason": "K 线不足 21 根，算不出摆动高低点"}
+    window = closes[-21:-1]  # 最近 20 根已收盘 K 线（不含最新一根）
+    if direction == "LONG":
+        stop = min(window)
+        if stop >= entry:
+            return {"ok": False,
+                    "reason": f"摆动低点止损 {stop} 不低于入场价 {entry}，"
+                              "算不出有效止损"}
+        risk = entry - stop
+        return {"ok": True, "stop": stop, "tp1": entry + risk,
+                "tp2": entry + 2 * risk, "reward_risk": 2.0,
+                "swing_window_bars": len(window)}
+    stop = max(window)
+    if stop <= entry:
+        return {"ok": False,
+                "reason": f"摆动高点止损 {stop} 不高于入场价 {entry}，"
+                          "算不出有效止损"}
+    risk = stop - entry
+    return {"ok": True, "stop": stop, "tp1": entry - risk,
+            "tp2": entry - 2 * risk, "reward_risk": 2.0,
+            "swing_window_bars": len(window)}
+
+
+def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> dict[str, Any]:
+    """校验一条 webhook 信号，算出止损/止盈和仓位预览。
+
+    返回 ok=True 时带 order_payload（可直接喂给 _build_order_preview /
+    execute_live_order）；ok=False 时带 reason，说明哪条守卫拦住了。
+    守卫顺序：字段与方向 → 时间戳新鲜度 → 趋势配合/同向 → 价格贴近市价
+    → 摆动止损/止盈与 RR → 仓位与杠杆（复用 _build_order_preview 的校验）。
+    """
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    direction = str(payload.get("direction") or "").strip().upper()
+    if direction not in ("LONG", "SHORT"):
+        return {"ok": False, "reason": f"direction 只能是 long/short，收到 {direction}"}
+    entry = _f(payload.get("price"))
+    if entry is None or entry <= 0:
+        return {"ok": False, "reason": "price 必须是大 0 的数字"}
+    if _OPEN_LIVE_POSITIONS:
+        return {"ok": False,
+                "reason": f"已有 1 个实盘仓在持仓中（{list(_OPEN_LIVE_POSITIONS)}），"
+                          "最多只持 1 仓，不开新单"}
+    key = "btc" if symbol == "BTCUSDT" else "eth"
+    t = trend.get(key) or {}
+    if trend.get("btc_cooperates") is None:
+        return {"ok": False, "reason": "趋势 K 线拉取失败，BTC 趋势未知，保守不开单"}
+    if direction == "LONG" and trend.get("btc_cooperates") is not True:
+        return {"ok": False,
+                "reason": "BTC 不配合（1h 涨、4h 跌，趋势不对齐），做多不开单"}
+    if direction == "SHORT" and not (t.get("aligned") and t.get("direction") == "SHORT"):
+        return {"ok": False,
+                "reason": f"{symbol} 趋势未同向做空（1h/4h 不同向或不是向下），"
+                          "做空不开单"}
+    if direction == "LONG" and not (t.get("aligned") and t.get("direction") == "LONG"):
+        return {"ok": False,
+                "reason": f"{symbol} 趋势未同向做多（1h/4h 不同向或不是向上），"
+                          "做多不开单"}
+    last_close = (t.get("h1") or {}).get("last")
+    if last_close and abs(entry - last_close) / last_close > 0.02:
+        return {"ok": False,
+                "reason": f"信号价 {entry} 与市价 {last_close} 偏离超过 2%，"
+                          "可能是过期或错误信号，不开单"}
+    swing = _swing_levels(symbol, direction, entry)
+    if not swing.get("ok"):
+        return {"ok": False, "reason": swing.get("reason")}
+    order_payload = {
+        "symbol": symbol, "side": direction, "entry": entry,
+        "stop": swing["stop"], "tp1": swing["tp1"], "tp2": swing["tp2"],
+        "equity_usdt": _f(payload.get("equity_usdt"), 5.0),
+    }
+    preview = _build_order_preview(order_payload)
+    if not preview.get("ok"):
+        return {"ok": False, "reason": preview.get("reason")}
+    fee_estimate = round(preview["notional_usdt"] * WEBHOOK_FEE_RATE, 4)
+    return {"ok": True, "preview": preview, "swing": swing,
+            "fee_estimate_usdt": fee_estimate,
+            "order_payload": order_payload}
+
+
 # ---------------------------------------------------------------- 下单端点（v1.4.0，默认只演练）
 @app.post("/trade/dry-run")
 def trade_dry_run(payload: dict = Body(...)) -> dict[str, Any]:
@@ -899,3 +1062,113 @@ def trade_live(payload: dict = Body(...)) -> dict[str, Any]:
                 "reason": "做空需趋势同向确认（short_trend_aligned=true），"
                           "否则不开实盘单"}
     return execute_live_order(payload)
+
+
+# ---------------------------------------------------------------- Webhook 端点（v1.5.0）
+@app.post("/webhook/signal")
+def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any]:
+    """本地 Trend Workbench 直推信号入口（v1.5.0，不经 Telegram 中转）。
+
+    认证：请求头 X-Webhook-Secret 或 Authorization: Bearer <secret>，
+    密钥是 Render 环境变量 SIGNAL_WEBHOOK_SECRET；未设则端点关闭（503），
+    密钥不对则 401。密钥绝不进日志、绝不进返回值。
+    入参：symbol（仅 BTCUSDT/ETHUSDT）、direction（long/short）、
+    price（数字）、source（须为 trend-workbench）、ts（ISO 时间戳，
+    超过 5 分钟视为过期）、id（唯一信号 id，1 小时内重复只记一次）。
+    校验通过后按摆动高低点算止损/止盈（TP1=1R、TP2=2R），再走同一套
+    守卫：BTC 不配合做多不开、趋势不同向不开、RR < 1:2 不开、
+    名义价值 < 5 USDT 不开、杠杆 > 5x 不开、已有 1 个实盘仓不开。
+    默认（LIVE_TRADING=false 或 DRY_RUN=true）只记纸面候选，不发真单；
+    实盘开启时才走已有的 execute_live_order()，不另开下单路径。
+    """
+    auth_err = _check_webhook_auth(request)
+    if auth_err is not None:
+        status_code = auth_err.pop("status_code")
+        return JSONResponse(status_code=status_code,
+                            content={**auth_err, "accepted": False,
+                                     "status_code": status_code})
+    payload = payload or {}
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    if symbol not in WEBHOOK_ALLOWLIST:
+        return JSONResponse(status_code=400,
+                            content={"accepted": False, "status_code": 400,
+                                     "reason": f"symbol 只接受 BTCUSDT/ETHUSDT，收到 {symbol or '空'}"
+                                               "（Meme 币不在币安合约上线，下不了单）"})
+    if str(payload.get("source") or "").strip() != "trend-workbench":
+        return JSONResponse(status_code=400,
+                            content={"accepted": False, "status_code": 400,
+                                     "reason": "source 须为 trend-workbench，只接受本地工作台直推"})
+    signal_id = str(payload.get("id") or "").strip()
+    if not signal_id:
+        return JSONResponse(status_code=400,
+                            content={"accepted": False, "status_code": 400,
+                                     "reason": "缺少 id：每条信号须带唯一 id，用于 1 小时内去重"})
+    now = time.time()
+    seen_at = _WEBHOOK_SEEN_IDS.get(signal_id)
+    if seen_at is not None and now - seen_at < WEBHOOK_DEDUP_SECONDS:
+        return {"accepted": True, "duplicate": True, "status_code": 200,
+                "symbol": symbol, "signal_id": signal_id,
+                "reason": "1 小时内已收到同一 id 的信号，重复推送，不重新下单"}
+    ts = _parse_webhook_ts(payload.get("ts"))
+    if ts is None:
+        return JSONResponse(status_code=400,
+                            content={"accepted": False, "status_code": 400,
+                                     "reason": "ts 须为 ISO 时间戳（如 2026-12-07T11:40:00Z）"})
+    age = abs((datetime.now(timezone.utc) - ts).total_seconds())
+    if age > WEBHOOK_MAX_AGE_SECONDS:
+        return JSONResponse(status_code=400,
+                            content={"accepted": False, "status_code": 400,
+                                     "reason": f"信号时间戳已过期 {age:.0f} 秒（超过 5 分钟），不开单"})
+    _WEBHOOK_SEEN_IDS[signal_id] = now
+    # 清掉 1 小时以上的去重记录，避免内存一直涨。
+    for old_id in [k for k, v in _WEBHOOK_SEEN_IDS.items()
+                   if now - v >= WEBHOOK_DEDUP_SECONDS]:
+        _WEBHOOK_SEEN_IDS.pop(old_id, None)
+
+    trend = fetch_trend()
+    check = _validate_webhook_signal(payload, trend)
+    if not check.get("ok"):
+        return {"accepted": False, "status_code": 200, "symbol": symbol,
+                "signal_id": signal_id, "direction": str(payload.get("direction") or "").upper(),
+                "reason": check.get("reason"),
+                "btc_cooperates": trend.get("btc_cooperates")}
+    preview = check["preview"]
+    record = {
+        "signal_id": signal_id, "symbol": symbol,
+        "direction": preview["side"], "source": "trend-workbench",
+        "entry": preview["entry"], "stop": preview["stop"],
+        "tp1": preview["tp1"], "tp2": preview["tp2"],
+        "reward_risk": preview["reward_risk"],
+        "risk_usdt": preview["risk_usdt"],
+        "nominal_usdt": preview["nominal_usdt"],
+        "notional_usdt": preview["notional_usdt"],
+        "quantity": preview["quantity"],
+        "leverage": preview["leverage"],
+        "fee_estimate_usdt": check["fee_estimate_usdt"],
+        "btc_cooperates": trend.get("btc_cooperates"),
+        "received_at_utc": _now_iso(),
+    }
+    live = _live_trading_status()
+    if not live["live_trading"]:
+        _WEBHOOK_CANDIDATES.append({**record, "mode": "paper"})
+        del _WEBHOOK_CANDIDATES[:-20]
+        return {"accepted": True, "duplicate": False, "status_code": 200,
+                "mode": "paper", "sent_to_binance": False, "executed": False,
+                "reason": f"纸面模式：{live['reason']}，只记录候选，未发真单",
+                **record}
+    order_payload = {**check["order_payload"],
+                     "btc_cooperates": trend.get("btc_cooperates"),
+                     "eligible_to_open": True,
+                     "short_trend_aligned":
+                         bool((trend.get("btc" if symbol == "BTCUSDT" else "eth") or {})
+                              .get("aligned") and
+                              (trend.get("btc" if symbol == "BTCUSDT" else "eth") or {})
+                              .get("direction") == "SHORT")}
+    result = execute_live_order(order_payload)
+    _WEBHOOK_CANDIDATES.append({**record, "mode": "live",
+                                "executed": bool(result.get("executed"))})
+    del _WEBHOOK_CANDIDATES[:-20]
+    return {"accepted": True, "duplicate": False, "status_code": 200,
+            "mode": "live", "sent_to_binance": bool(result.get("sent_to_binance")),
+            "executed": bool(result.get("executed")),
+            "live_result": result, **record}
