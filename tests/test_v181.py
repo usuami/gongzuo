@@ -1,0 +1,33 @@
+import os, sys, tempfile, unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import main, market_router
+
+class V181Tests(unittest.TestCase):
+    def test_symbol_normalization(self):
+        self.assertEqual(market_router.normalize_symbol('BTC-USDT-SWAP'), 'BTCUSDT')
+        self.assertEqual(market_router.normalize_symbol('1000PEPE-USDT-SWAP'), '1000PEPEUSDT')
+    def test_dynamic_contract_sizing(self):
+        old = market_router.instrument_size_rules
+        market_router.instrument_size_rules = lambda s: {'instId':s[:-4]+'-USDT-SWAP','ctVal':0.01,'ctValCcy':s[:-4],'lotSz':1.0,'minSz':1.0,'tickSz':0.0001,'ctMult':1.0}
+        try:
+            result=main._build_order_preview({'symbol':'PEPEUSDT','side':'LONG','entry':1,'stop':0.98,'tp1':1.02,'tp2':1.04,'equity_usdt':1000})
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['exchange'],'OKX')
+            self.assertAlmostEqual(result['quantity'], result['contracts']*0.01)
+            self.assertGreaterEqual(result['contracts'], result['min_contracts'])
+        finally: market_router.instrument_size_rules=old
+    def test_live_order_is_hard_locked(self):
+        result=main.execute_live_order({'symbol':'BTCUSDT'})
+        self.assertFalse(result['executed']); self.assertFalse(result['sent_to_binance'])
+    def test_dynamic_trend_accepts_arbitrary_market(self):
+        old=market_router.routed_candles
+        rows=[{'close':100+i*0.1,'source':'MOCK_OKX'} for i in range(100)]
+        market_router.routed_candles=lambda s, interval, limit: rows
+        try:
+            result=main.fetch_trend(['PEPEUSDT'])
+            self.assertTrue(result['ok'], result)
+            self.assertIn('PEPEUSDT',result['markets'])
+            self.assertIn('BTCUSDT',result['markets'])
+        finally: market_router.routed_candles=old
+
+if __name__=='__main__': unittest.main()
