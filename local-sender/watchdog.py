@@ -77,9 +77,29 @@ def restart_workbench() -> bool:
         time.sleep(5)
         if health_ok():
             log("工作台启动成功，/health 已恢复")
+            hold_session()
             return True
     log("启动后 40 秒仍未就绪；本轮不推信号，下轮继续检查")
     return False
+
+
+def hold_session() -> None:
+    """工作台 90 秒没窗口就自动退出，所以重启后要挂一个 session 占住，
+    否则它很快又会自己退出，下一轮又得重启。用 curl 长连接挂 3600 秒，
+    到期后下一轮看门狗发现工作台掉了会再重启并重新占住。"""
+    session_log = Path(os.environ.get("TW_SESSION_LOG", "/tmp/tw-session.log"))
+    try:
+        session_log.parent.mkdir(parents=True, exist_ok=True)
+        with session_log.open("a", encoding="utf-8") as f:
+            subprocess.Popen(
+                ["curl", "-s", "-N", "--max-time", "3600",
+                 f"{WORKBENCH_BASE}/session"],
+                stdout=f, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+        log("已挂 session 占住工作台（3600 秒）")
+    except Exception as e:
+        log(f"挂 session 失败（{type(e).__name__}: {e}），工作台可能 90 秒后退出，下轮再拉起")
 
 
 def run_sender() -> None:

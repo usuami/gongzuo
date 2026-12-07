@@ -16,9 +16,12 @@ class V181Tests(unittest.TestCase):
             self.assertAlmostEqual(result['quantity'], result['contracts']*0.01)
             self.assertGreaterEqual(result['contracts'], result['min_contracts'])
         finally: market_router.instrument_size_rules=old
-    def test_live_order_is_hard_locked(self):
+    def test_live_order_needs_switches_and_keys(self):
+        for k in ('LIVE_TRADING','DRY_RUN','OKX_API_KEY','OKX_API_SECRET','OKX_API_PASSPHRASE'):
+            os.environ.pop(k, None)
         result=main.execute_live_order({'symbol':'BTCUSDT'})
         self.assertFalse(result['executed']); self.assertFalse(result['sent_to_exchange'])
+        self.assertFalse(main._live_trading_status()['live_trading'])
     def test_dynamic_trend_accepts_arbitrary_market(self):
         old=market_router.routed_candles
         rows=[{'close':100+i*0.1,'source':'OKX'} for i in range(100)]

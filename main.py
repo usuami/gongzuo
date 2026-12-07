@@ -53,7 +53,7 @@ SIGNAL_WEBHOOK_SECRET（HMAC 常量时间比较），未设则端点关闭（503
   - 本服务不实现提现，任何提现相关调用一律拒绝。
 
 轻量说明（Render 512 MB）：
-  - Python  only，无 Node、无 Trend Workbench 服务、无子进程、无后台线程、
+  - Python  only，无 Node、无 Trend Workbench 服务、无子进程、仅一个模拟仓引擎后台线程、
     无大内存缓存；每次请求现拉现算、用完即丢。
   - requirements.txt 只有 fastapi、uvicorn、requests。
   - Render 上用单实例、单 worker 启动：
@@ -359,32 +359,35 @@ def _dry_run_enabled() -> bool:
     return _env_bool("DRY_RUN", True)
 
 
-def _live_trading_status() -> dict[str, Any]:
-    """返回实盘开关状态。
+def _okx_creds() -> tuple[str, str, str]:
+    return (os.environ.get("OKX_API_KEY", ""), os.environ.get("OKX_API_SECRET", ""),
+            os.environ.get("OKX_API_PASSPHRASE", ""))
 
-    live_trading=True 仅当 LIVE_TRADING=true 且 DRY_RUN=false 且
-    BINANCE_API_KEY + BINANCE_API_SECRET 齐全。其他任何情况都只做模拟。
-    本服务不实现提现；任何提现调用都不存在。
+
+def _live_trading_status() -> dict[str, Any]:
+    """v1.9.0：实盘需要三件事同时成立，缺一就只做模拟。
+
+    LIVE_TRADING=true、DRY_RUN=false、OKX_API_KEY/SECRET/PASSPHRASE 齐全。
+    OKX_DEMO=true 时走 OKX 模拟盘环境（x-simulated-trading），用于联调。
+    本服务不实现提现。
     """
     requested = _env_bool("LIVE_TRADING", False)
-    dry_run = True  # v1.8.2: force paper mode; no exchange order adapter exists.
-    base = {"live_trading_requested": requested, "dry_run": True,
-            "live_trading_hard_locked": True}
-    return {**base, "live_trading": False, "paper_only": True,
-            "reason": "v1.8.2 已移除交易所实盘接口：仅允许模拟交易"}
+    dry_run = _dry_run_enabled()
+    k, sec, pw = _okx_creds()
+    base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
+            "okx_demo": _env_bool("OKX_DEMO", False), "live_trading_hard_locked": False}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
     if dry_run:
         return {**base, "live_trading": False, "paper_only": True,
-                "reason": "DRY_RUN=true（默认），只演练、不发真单；"
-                          "真下单需把 DRY_RUN 设为 false"}
-    if not (has_key and has_secret):
+                "reason": "DRY_RUN=true（默认），只演练；真下单需把 DRY_RUN 设为 false"}
+    if not (k and sec and pw):
         return {**base, "live_trading": False, "paper_only": True,
-                "reason": "LIVE_TRADING=true 且 DRY_RUN=false，"
-                          "但 BINANCE_API_KEY/BINANCE_API_SECRET 未齐全，仍按模拟跑"}
+                "reason": "OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE 未齐全，仍按模拟跑"}
     return {**base, "live_trading": True, "paper_only": False,
-            "reason": "LIVE_TRADING=true、DRY_RUN=false、币安 Key 齐全，实盘已开启"}
+            "reason": "实盘已开启：信号通过风控后自动在 OKX 下单"
+                      + ("（OKX 模拟盘环境）" if base["okx_demo"] else "")}
 
 
 def _round_down_qty(qty: float, step: float) -> float:
@@ -443,11 +446,164 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
             "order_type":"PAPER_MARKET","stop_type":"PAPER_STOP","tp_type":"PAPER_TAKE_PROFIT"}
 
 
-def execute_live_order(order: dict[str, Any]) -> dict[str, Any]:
-    """Permanent safety stop for this paper-only release."""
-    return {"executed": False, "sent_to_exchange": False, "paper_only": True,
-            "live_trading": False,
-            "reason": "v1.8.2 不包含实盘下单接口；本版本只允许模拟交易。"}
+import base64
+import threading as _threading
+_LIVE_LOCK = _threading.Lock()
+OKX_REST = "https://www.okx.com"
+
+
+def _okx_call(method: str, path: str, params: Optional[dict] = None,
+              body: Optional[dict] = None) -> dict[str, Any]:
+    key, secret, passphrase = _okx_creds()
+    req_path = path + ("?" + urllib.parse.urlencode(params) if params else "")
+    body_s = json.dumps(body, separators=(",", ":")) if body else ""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
+        f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
+    sign = base64.b64encode(hmac.new(secret.encode(), (ts + method + req_path + body_s).encode(),
+                                     hashlib.sha256).digest()).decode()
+    headers = {"OK-ACCESS-KEY": key, "OK-ACCESS-SIGN": sign, "OK-ACCESS-TIMESTAMP": ts,
+               "OK-ACCESS-PASSPHRASE": passphrase, "Content-Type": "application/json"}
+    if _env_bool("OKX_DEMO", False):
+        headers["x-simulated-trading"] = "1"
+    r = requests.request(method, OKX_REST + req_path, headers=headers,
+                         data=body_s or None, timeout=15)
+    try:
+        return r.json()
+    except ValueError:
+        return {"code": f"http{r.status_code}", "msg": r.text[:200], "data": []}
+
+
+def _okx_ok(resp: dict[str, Any]) -> bool:
+    if resp.get("code") != "0":
+        return False
+    return all(str(d.get("sCode", "0")) == "0" for d in resp.get("data", []) if isinstance(d, dict))
+
+
+def _okx_err(resp: dict[str, Any]) -> str:
+    for d in resp.get("data", []) or []:
+        if isinstance(d, dict) and str(d.get("sCode", "0")) != "0":
+            return f"{d.get('sCode')}: {d.get('sMsg')}"
+    return f"{resp.get('code')}: {resp.get('msg')}"
+
+
+def _fmt_px(px: float, tick: float) -> str:
+    tick = tick if tick > 0 else 1e-8
+    dec = max(0, -int(math.floor(math.log10(tick) + 1e-9))) if tick < 1 else 0
+    return f"{round(round(px / tick) * tick, dec):.{dec}f}"
+
+
+def _fmt_sz(x: float, lot: float) -> str:
+    dec = max(0, -int(math.floor(math.log10(lot) + 1e-9))) if lot < 1 else 0
+    return f"{x:.{dec}f}"
+
+
+def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str, Any]:
+    """在 OKX 真实下单：市价开仓 + 两张 OCO 保护单（TP1 半仓、TP2 余仓，止损各覆盖）。
+
+    保护单挂失败时立刻市价平掉刚开的仓，绝不留裸仓。
+    """
+    def fail(reason: str, **extra: Any) -> dict[str, Any]:
+        return {"executed": False, "sent_to_exchange": bool(extra.pop("sent", False)),
+                "live_trading": True, "reason": reason, **extra}
+
+    st = _live_trading_status()
+    if not st["live_trading"]:
+        return fail(st["reason"], live_trading=False) | {"live_trading": False}
+    try:
+        symbol, inst = preview["symbol"], preview["instId"]
+        rules = market_router.instrument_size_rules(symbol)
+        lot, minsz, tick, ctval = rules["lotSz"], rules["minSz"], rules["tickSz"], rules["ctVal"]
+        # 1) 账户模式 + 持仓 + 可用余额
+        cfg = _okx_call("GET", "/api/v5/account/config")
+        if cfg.get("code") != "0" or not cfg.get("data"):
+            return fail("读取 OKX 账户配置失败：" + _okx_err(cfg))
+        ls_mode = cfg["data"][0].get("posMode") == "long_short_mode"
+        pos = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+        if pos.get("code") != "0":
+            return fail("读取 OKX 持仓失败，不开新单：" + _okx_err(pos))
+        open_pos = [x.get("instId") for x in pos.get("data", []) if abs(float(x.get("pos") or 0)) > 0]
+        if open_pos:
+            return fail(f"OKX 账户已有持仓 {open_pos}，最多同时 1 仓，不开新单")
+        bal = _okx_call("GET", "/api/v5/account/balance", {"ccy": "USDT"})
+        try:
+            det = bal["data"][0]["details"][0]
+            avail = float(det.get("availEq") or det.get("availBal") or 0)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return fail("读取 OKX USDT 可用余额失败：" + _okx_err(bal))
+        # 2) 本金取 AI 额度与真实可用余额的较小值，必要时按小本金重算仓位
+        eq = min(float(preview["equity_usdt"]), avail)
+        if eq <= 0:
+            return fail(f"OKX 可用 USDT 余额为 {avail:g}，不开单")
+        if eq < float(preview["equity_usdt"]) * 0.999:
+            pv = _build_order_preview({"symbol": symbol, "side": preview["side"], "entry": preview["entry"],
+                                       "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
+                                       "equity_usdt": eq})
+            if not pv.get("ok"):
+                return fail("按真实可用余额重算后无法开仓：" + str(pv.get("reason")))
+            preview = pv
+        lever = int(preview["leverage"])
+        contracts = float(preview["contracts"])
+        margin_need = float(preview["notional_usdt"]) / lever
+        if margin_need * 1.05 > avail:
+            return fail(f"可用保证金 {avail:.4f} 不足（需约 {margin_need:.4f} USDT）")
+        side = "buy" if preview["side"] == "LONG" else "sell"
+        close_side = "sell" if side == "buy" else "buy"
+        ps = ({"posSide": "long" if preview["side"] == "LONG" else "short"} if ls_mode else {})
+        # 3) 杠杆 + 市价开仓
+        lv = _okx_call("POST", "/api/v5/account/set-leverage",
+                       body={"instId": inst, "lever": str(lever), "mgnMode": "isolated", **ps})
+        if lv.get("code") != "0":
+            return fail("设置杠杆失败，不开单：" + _okx_err(lv))
+        cl = "n" + uuid.uuid4().hex[:30]
+        od = _okx_call("POST", "/api/v5/trade/order", body={
+            "instId": inst, "tdMode": "isolated", "side": side, "ordType": "market",
+            "sz": _fmt_sz(contracts, lot), "clOrdId": cl, **ps})
+        if not _okx_ok(od):
+            return fail("开仓下单被 OKX 拒绝：" + _okx_err(od), sent=True)
+        ord_id = od["data"][0].get("ordId")
+        filled, avg_px = 0.0, float(preview["entry"])
+        for _ in range(6):
+            q = _okx_call("GET", "/api/v5/trade/order", {"instId": inst, "ordId": ord_id})
+            if q.get("code") == "0" and q.get("data"):
+                filled = float(q["data"][0].get("accFillSz") or 0)
+                avg_px = float(q["data"][0].get("avgPx") or avg_px)
+                if q["data"][0].get("state") in ("filled", "canceled"):
+                    break
+            time.sleep(0.5)
+        if filled <= 0:
+            _okx_call("POST", "/api/v5/trade/cancel-order", body={"instId": inst, "ordId": ord_id})
+            return fail("市价单未成交，已撤单，无持仓", sent=True, ord_id=ord_id)
+        # 4) 保护单：TP1 半仓 / TP2 余仓，止损覆盖两张
+        tp1_c = math.floor((filled / 2) / lot + 1e-10) * lot
+        pieces = ([(tp1_c, preview["tp1"]), (filled - tp1_c, preview["tp2"])]
+                  if tp1_c >= minsz and filled - tp1_c >= minsz else [(filled, preview["tp2"])])
+        algo_ids, errs = [], []
+        for sz, tp in pieces:
+            r = _okx_call("POST", "/api/v5/trade/order-algo", body={
+                "instId": inst, "tdMode": "isolated", "side": close_side, "ordType": "oco",
+                "sz": _fmt_sz(sz, lot), "reduceOnly": True,
+                "tpTriggerPx": _fmt_px(float(tp), tick), "tpOrdPx": "-1", "tpTriggerPxType": "last",
+                "slTriggerPx": _fmt_px(float(preview["stop"]), tick), "slOrdPx": "-1",
+                "slTriggerPxType": "last", **ps})
+            if _okx_ok(r):
+                algo_ids.append(r["data"][0].get("algoId"))
+            else:
+                errs.append(_okx_err(r))
+        if errs:
+            cp = _okx_call("POST", "/api/v5/trade/close-position",
+                           body={"instId": inst, "mgnMode": "isolated", "autoCxl": True, **ps})
+            return fail("保护单挂单失败，已立即市价平仓：" + "; ".join(errs),
+                        sent=True, emergency_closed=(cp.get("code") == "0"),
+                        emergency_close_error=None if cp.get("code") == "0" else _okx_err(cp),
+                        ord_id=ord_id)
+        return {"executed": True, "sent_to_exchange": True, "live_trading": True,
+                "exchange": "OKX", "instId": inst, "side": preview["side"], "ord_id": ord_id,
+                "filled_contracts": filled, "avg_fill_price": avg_px, "leverage": lever,
+                "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
+                "algo_ids": algo_ids, "okx_demo": _env_bool("OKX_DEMO", False),
+                "reason": "实盘已开仓并挂好止损/止盈"}
+    except Exception as exc:
+        return fail(f"实盘下单异常：{type(exc).__name__}: {exc}。请到 OKX 手动核对持仓和保护单。", sent=True)
 
 
 def _f(v: Any, default: Optional[float] = None) -> Optional[float]:
@@ -753,7 +909,92 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.8.2")
+app = FastAPI(title="NEXUS QUANT", version="1.9.0")
+
+
+# ---------------------------------------------------------------- v1.8.3 修复
+# 1) 内置模拟仓引擎：服务自己每 N 秒跑一次 _paper_engine_cycle()，
+#    不再依赖外部 Worker / PAPER_ENGINE_TOKEN。PAPER_ENGINE_AUTORUN=false 可关闭。
+# 2) 恢复 GET /（看板）、/health、/settings（v1.8.2 误删，dashboard.html 仍在调用）。
+import threading
+
+_ENGINE_STATE: dict[str, Any] = {"running": False, "last_run": None, "last_ok": None,
+                                 "last_error": None, "last_actions": []}
+
+
+def _engine_loop() -> None:
+    try:
+        interval = max(20, int(os.environ.get("PAPER_ENGINE_INTERVAL", "60")))
+    except ValueError:
+        interval = 60
+    _ENGINE_STATE["running"] = True
+    while True:
+        try:
+            res = _paper_engine_cycle()
+            _ENGINE_STATE.update(last_ok=bool(res.get("ok")), last_error=res.get("source_error"),
+                                 last_actions=res.get("actions", []))
+        except Exception as exc:  # 引擎出错不能把线程带死
+            _ENGINE_STATE.update(last_ok=False, last_error=f"{type(exc).__name__}: {exc}")
+        _ENGINE_STATE["last_run"] = _now_iso()
+        time.sleep(interval)
+
+
+@app.on_event("startup")
+def _start_paper_engine() -> None:
+    if _env_bool("PAPER_ENGINE_AUTORUN", True) and not _ENGINE_STATE["running"]:
+        threading.Thread(target=_engine_loop, name="paper-engine", daemon=True).start()
+
+
+def _db_persistent() -> bool:
+    return not str(PAPER_DB_PATH).startswith("/tmp/")
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard_page():
+    f = Path(__file__).with_name("dashboard.html")
+    if not f.exists():
+        return HTMLResponse("dashboard.html 不存在", status_code=404)
+    return HTMLResponse(f.read_text(encoding="utf-8"))
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    st = _live_trading_status()
+    return {"ok": True, "version": "1.9.0", "mode": "paper",
+            "live_trading": bool(st.get("live_trading", False)), "live": st,
+            "paper_engine": dict(_ENGINE_STATE),
+            "paper_db_persistent": _db_persistent(), "paper_db_path": PAPER_DB_PATH,
+            "checked_at": _now_iso()}
+
+
+@app.get("/settings")
+def get_settings() -> dict[str, Any]:
+    return {"ai_capital_usdt": _AI_CAPITAL_USDT,
+            "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 8)}
+
+
+@app.post("/settings")
+def set_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    global _AI_CAPITAL_USDT
+    token = os.environ.get("ADMIN_TOKEN", "")
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    try:
+        value = float(payload.get("ai_capital_usdt"))
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "额度必须是数字"})
+    if not (0.01 <= value <= 100000):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "额度范围 0.01 至 100000"})
+    _AI_CAPITAL_USDT = value
+    persisted = True
+    try:
+        AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AI_SETTINGS_PATH.write_text(json.dumps({"ai_capital_usdt": value}), encoding="utf-8")
+    except OSError:
+        persisted = False
+    return {"ok": True, "persisted": persisted, "ai_capital_usdt": value}
 
 
 @app.get("/market/universe")
@@ -834,7 +1075,9 @@ def signals() -> dict[str, Any]:
 def paper() -> dict[str, Any]:
     """v1.8.0 persistent SQLite paper ledger."""
     try:
-        return _paper_snapshot()
+        snap = _paper_snapshot()
+        snap["db_persistent"] = _db_persistent()
+        return snap
     except Exception as exc:
         return {"exists": False, "has_position": False, "mode": "paper",
                 "error": str(exc), "note": "模拟账本读取失败，请检查 Persistent Disk"}
@@ -1013,45 +1256,17 @@ def trade_dry_run(payload: dict = Body(...)) -> dict[str, Any]:
 @app.post("/trade/live")
 def trade_live(payload: dict = Body(...),
                x_trade_confirmation_token: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    """实盘下单入口：默认被挡住。
-
-    只有同时满足才真发单：LIVE_TRADING=true 且 DRY_RUN=false 且
-    币安 Key 齐全，且入参里明确传了信号确认——做多需
-    btc_cooperates=true 且 eligible_to_open=true；做空需
-    short_trend_aligned=true 且 eligible_to_open=true。
-    缺确认、缺开关、缺 Key、DRY_RUN=true 时一律只返回预览/拒绝，
-    绝不发单。非白名单币永远只记模拟。
-    """
-    payload = payload or {}
-    return {"executed":False,"dry_run":True,"sent_to_binance":False,
-            "live_trading":False,"paper_only":True,
-            "reason":"本版本实盘交易永久硬锁；只允许模拟交易。"}
-    confirm_token = os.environ.get("NEXUS_TRADE_CONFIRMATION_TOKEN", "")
-    if not confirm_token or not x_trade_confirmation_token or not hmac.compare_digest(
-            x_trade_confirmation_token, confirm_token):
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_exchange": False,
-                "reason": "实盘确认凭证未配置或不正确；真实下单接口保持锁定。"}
-    side = str(payload.get("side") or "LONG").strip().upper()
-    if payload.get("manual_confirmation") is not True:
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_exchange": False,
-                "reason": "缺少人工确认：实盘订单必须由用户明确提交 manual_confirmation=true，自动信号不能直接触发实盘。"}
-    if payload.get("eligible_to_open") is not True:
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_exchange": False,
-                "reason": "缺少信号确认：需传 eligible_to_open=true（统一信号里"
-                          "该币可开单），否则不开实盘单"}
-    if side in ("LONG", "BUY") and payload.get("btc_cooperates") is not True:
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_exchange": False,
-                "reason": "做多需 BTC 配合（btc_cooperates=true），否则不开实盘单"}
-    if side in ("SHORT", "SELL") and payload.get("short_trend_aligned") is not True:
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_exchange": False,
-                "reason": "做空需趋势同向确认（short_trend_aligned=true），"
-                          "否则不开实盘单"}
-    return execute_live_order(payload)
+    """手动实盘入口：需要 NEXUS_TRADE_CONFIRMATION_TOKEN 请求头，入参同 /trade/dry-run。
+    自动入口是 /webhook/signal；两者共用同一套 OKX 下单与保护单逻辑。"""
+    token = os.environ.get("NEXUS_TRADE_CONFIRMATION_TOKEN", "")
+    if not token or not x_trade_confirmation_token or not hmac.compare_digest(x_trade_confirmation_token, token):
+        return {"executed": False, "sent_to_exchange": False,
+                "reason": "NEXUS_TRADE_CONFIRMATION_TOKEN 未配置或请求头不正确"}
+    pv = _build_order_preview(payload or {})
+    if not pv.get("ok"):
+        return {"executed": False, "sent_to_exchange": False, "reason": pv.get("reason")}
+    with _LIVE_LOCK:
+        return execute_live_order(pv, str((payload or {}).get("id") or ""))
 
 
 # ---------------------------------------------------------------- Webhook 端点（v1.5.0）
@@ -1163,21 +1378,22 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                 "reason": ("模拟仓已创建，未发送币安订单" if paper_result.get("opened")
                            else f"信号已接收但未开模拟仓：{paper_result.get('reason')}"),
                 **record}
-    # 即使部署环境误开启实盘，自动 webhook 也只生成待人工审核的订单预览，
-    # 不允许外部信号绕过用户确认直接下单。
-    order_payload = {**check["order_payload"],
-                     "btc_cooperates": trend.get("btc_cooperates"),
-                     "eligible_to_open": True,
-                     "short_trend_aligned":
-                         bool((trend.get(_TREND_KEY.get(symbol, "btc")) or {})
-                              .get("aligned") and
-                              (trend.get(_TREND_KEY.get(symbol, "btc")) or {})
-                              .get("direction") == "SHORT")}
-    _WEBHOOK_CANDIDATES.append({**record, "mode": "awaiting_manual_confirmation",
-                                "executed": False})
+    # 实盘：信号过风控后自动下单（没信号不下；非 OKX 在线合约在前面已被拒绝）。
+    with _LIVE_LOCK:
+        live_result = execute_live_order(preview, signal_id)
+    _paper_init()
+    with _paper_connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
+            signal_id, symbol, record["direction"], json.dumps(record, ensure_ascii=False),
+            "live_opened" if live_result.get("executed") else "live_failed",
+            None if live_result.get("executed") else live_result.get("reason"), _now_iso()))
+        _paper_event(conn, signal_id, "LIVE_OPENED" if live_result.get("executed") else "LIVE_FAILED",
+                     json.loads(json.dumps(live_result, default=str)))
+        conn.commit()
+    _WEBHOOK_CANDIDATES.append({**record, "mode": "live", "executed": bool(live_result.get("executed")),
+                                "paper_reason": live_result.get("reason")})
     del _WEBHOOK_CANDIDATES[:-20]
-    return {"accepted": True, "duplicate": False, "status_code": 200,
-            "mode": "awaiting_manual_confirmation", "sent_to_exchange": False,
-            "executed": False,
-            "reason": "信号已通过风控并生成预览，但 webhook 不会自动实盘下单；必须由用户单独人工确认。",
-            "order_preview": order_payload, **record}
+    return {"accepted": True, "duplicate": False, "status_code": 200, "mode": "live",
+            "sent_to_exchange": bool(live_result.get("sent_to_exchange")),
+            "executed": bool(live_result.get("executed")),
+            "reason": live_result.get("reason"), "live_result": live_result, **record}

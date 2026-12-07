@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.8.2**。只使用 OKX 在线 USDT 线性永续合约作为动态币池和 K 线来源；不请求 Binance 行情、不提供 Binance 账户/手续费入口。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.9.0**。只使用 OKX 在线 USDT 线性永续合约作为动态币池和 K 线来源；不请求 Binance 行情、不提供 Binance 账户/手续费入口。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -280,3 +280,35 @@ Worker（如套餐支持）只调用受令牌保护的 `/paper/engine/run`。
 - `TREND_SYMBOLS=ALL` is the default: the sender reads `/market/universe` from Render and rotates through the complete OKX USDT-SWAP universe.
 - `SYMBOL_SCAN_BATCH=20` controls how many symbols are checked per sender run (1-100). At a one-minute schedule, 20 symbols/run means a pool of 200 symbols is revisited about every 10 minutes.
 - Set `TREND_SYMBOLS=BTCUSDT,ETHUSDT` to pin a smaller list. Workbench must support the requested symbol in `/api/candles`; unsupported symbols are logged and skipped.
+
+
+## v1.8.3 修复
+
+- **模拟仓自动平仓**：服务启动后内置后台线程，每 60 秒（`PAPER_ENGINE_INTERVAL`，最小 20）自动检查止损/TP1/TP2，不再需要 `PAPER_ENGINE_TOKEN` 和外部 Worker。要关闭设 `PAPER_ENGINE_AUTORUN=false`。`worker.py` 和 `/paper/engine/run` 仍保留，可有可无。
+- **恢复 `GET /`（看板）、`GET /health`、`GET/POST /settings`**。`POST /settings` 需要环境变量 `ADMIN_TOKEN`，请求头 `X-Admin-Token`。
+- **/tmp 不持久**：`/health` 和 `/paper` 新增 `paper_db_persistent` 字段。Render 免费版没有 Persistent Disk，重启/重新部署会清空模拟历史；要保留，挂磁盘并把 `PAPER_DB_PATH` 指到磁盘路径（如 `/data/paper-trading.sqlite3`）。
+- 实盘下单仍然硬锁，这是 v1.8.2 的设计，本版未改动。
+
+
+## v1.9.0：OKX 实盘自动下单（默认仍是模拟）
+
+**自动入口就是 `POST /webhook/signal`**：本地工作台推来哪个币的信号，通过风控后就在 OKX 给哪个币真实下单；没有信号就不下单。
+
+开启实盘需要同时满足（缺一就只做模拟，不会发真单）：
+
+| 环境变量 | 值 |
+|---|---|
+| `LIVE_TRADING` | `true` |
+| `DRY_RUN` | `false` |
+| `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE` | 你的 OKX API（只开交易权限，**禁止提现**，绑定 Render 出口 IP） |
+| `OKX_DEMO` | 可选，`true` 走 OKX 模拟盘环境（用模拟盘 API Key）。**强烈建议先用它联调** |
+| `NEXUS_TRADE_CONFIRMATION_TOKEN` | 可选，设了才能用手动入口 `POST /trade/live`（请求头 `X-Trade-Confirmation-Token`） |
+
+下单流程（逐信号）：风控（趋势同向、BTC 配合、RR≥1:2、1% 风险、杠杆≤5x）→ 查 OKX 账户是否已有持仓（有就不开，最多 1 仓）→ 本金取 `AI_CAPITAL_USDT` 与 OKX 真实可用 USDT 的较小值 → 设杠杆（逐仓）→ 市价开仓 → 挂两张 OCO 保护单（TP1 平一半、TP2 平余仓，止损覆盖两张）。**保护单挂失败会立即市价平仓**，不留裸仓。结果写进 `/paper` 的 events（`LIVE_OPENED` / `LIVE_FAILED`）。
+
+随时停止：把 `LIVE_TRADING` 改成 `false`（或 `DRY_RUN` 改成 `true`）即可，已开的仓位和保护单留在 OKX，需要你在 OKX 上自己处理。
+
+注意：
+- 实盘仓位和保护单由 OKX 管理，`/paper` 页面的模拟平仓引擎不管它们。
+- 币安 Key 不再使用，可以从 Render 删掉。
+- 逐信号的 `id` 去重写在数据库里；Render 免费版 `/tmp` 重启会清空，重启后同一 id 在 5 分钟内重推理论上可能重复下单，但 OKX 有持仓检查兜底。
