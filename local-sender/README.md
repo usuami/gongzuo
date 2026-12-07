@@ -1,6 +1,11 @@
-# 本地推送器 — Trend Workbench 直推 Render（v1.5.0）
+# 本地推送器 — Trend Workbench 直推 Render（v1.5.1）
 
-这个小脚本只做一件事：每轮查本地工作台的 BTC/ETH 1 小时 / 4 小时 K 线，
+本地 Muse/工作台必须先运行并提供 Trend Workbench 本地 API；本目录的 watchdog
+负责检查并尝试拉起工作台，sender 负责采集本地信号并推送到 Render。
+**Muse/工作台未启动时不会凭空产生本地信号**。Render 自身的行情轮询和模拟盘
+是独立链路，不依赖本地电脑在线。
+
+这个小脚本每轮查本地工作台的 BTC/ETH 1 小时 / 4 小时 K 线，
 1 小时与 4 小时同向、且价格刚突破最近 20 根摆动高/低点时，
 才把信号推给 Render 的 `POST /webhook/signal`。不经过 Telegram 中转下单。
 
@@ -8,7 +13,9 @@
 
 1. 本地 Trend Workbench 在跑，地址默认 `http://127.0.0.1:43127`
    （就是 `node server.mjs --port 43127` 起来的那个）。
-2. Render 上已经部署了 v1.5.0 的服务（`https://gongzuo-d1fc.onrender.com`）。
+2. Render 上已经部署了本项目的服务（`https://gongzuo-d1fc.onrender.com`），
+   并设置好 `SIGNAL_WEBHOOK_SECRET`。
+3. 本地 Muse/Trend Workbench 已安装，且能正常启动其 `server.mjs` API。
 
 ## 密钥怎么设（最重要）
 
@@ -74,15 +81,22 @@ python3 sender.py
 下一轮定时任务再来。工作台本身 90 秒没窗口就自动退出，
 所以跑这个脚本前先确认工作台在跑。
 
-## 看门狗 watchdog.py（v1.5.0 补丁，2026-12-07 12:35 CST）
+## 看门狗 watchdog.py（v1.5.1）
 
 `watchdog.py` 每分钟跑一轮：先查工作台 `/health`，挂了就重启
 （`node server.mjs --port 43127`），再跑一轮 `sender.py`。
 密钥只从环境变量读，脚本里绝不写密钥；没设密钥时只保活工作台、不推送。
-挂定时任务（每 1 分钟，密钥由用户自己填进本机 crontab，绝不提交到仓库）：
+工作台目录不再写死在某台电脑上。首次运行时可设置：
 
 ```bash
-* * * * * SIGNAL_WEBHOOK_SECRET='你自己定的那个长随机字符串' /usr/bin/python3 /home/hatch/workspace/render-signal-service/local-sender/watchdog.py >> /tmp/tw-watchdog.log 2>&1
+export TREND_WORKBENCH_DIR="$HOME/workspace/trend-workbench-v2.0.0/趋势判断工作台"
+export TREND_WORKBENCH_URL="http://127.0.0.1:43127"
+```
+
+挂定时任务（每 1 分钟，路径按你实际解压位置修改；密钥只放本机环境变量）：
+
+```bash
+* * * * * TREND_WORKBENCH_DIR="$HOME/workspace/trend-workbench-v2.0.0/趋势判断工作台" SIGNAL_WEBHOOK_SECRET='本机设置的同一密钥' /usr/bin/python3 /实际项目路径/local-sender/watchdog.py >> /tmp/tw-watchdog.log 2>&1
 ```
 
 ## 已知问题：live K 线会挂起（2026-12-07 12:35 CST 实测）
@@ -95,3 +109,13 @@ python3 sender.py
 信号推。实测当时缓存最后根已是 2.6 小时前，所以被正确拒推。
 兜底不变：Render 本来每分钟就自己拉一次 BTC 趋势，不靠本地推
 也能出信号，本地推只是多一路。
+
+## v1.5.1 可靠性改进
+
+- Render Webhook 推送增加最多 3 次短间隔重试；4xx 不盲目重试。
+- 网络超时/5xx 时把信号暂存到 `pending-signals.json`，下一轮 watchdog 继续补送。
+- 暂存信号最多保留 4 分钟，Render 端 5 分钟过期规则不变，过期信号自动丢弃。
+- 只有 Render 返回 `accepted: true` 或明确 `duplicate: true` 才记为已送达；HTTP 200 但风控拒绝不再误报“已推送”。
+- Render 端先完成行情校验再登记 Webhook 去重，避免行情接口临时故障时把未处理信号提前标记为已收到。
+- watchdog 支持环境变量配置工作台目录、启动命令和日志路径，兼容不同电脑目录。
+- 本地电脑关机、断网或 Muse/工作台未启动期间，无法保证本地信号产生；Render 自身行情扫描与模拟盘不受本地链路影响。

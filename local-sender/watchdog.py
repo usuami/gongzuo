@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
-"""看门狗：保证本地 Trend Workbench 一直跑、信号能推给 Render（v1.5.0）。
+"""本地工作台看门狗与信号推送调度器。
 
-每轮（挂在每 1 分钟的定时任务里）只做两件事：
-1. 查工作台 /health，挂了就重启（nohup node server.mjs --port 43127），
-   工作台 90 秒没窗口就自动退出，靠这步把它拉起来；
-2. 跑一轮 sender.py（信号推送器）。密钥只从环境变量
-   SIGNAL_WEBHOOK_SECRET 读，脚本本身绝不写密钥、绝不打印密钥。
-   没设密钥时 sender 会自己退出，本轮只记一条日志，不报错、不崩。
-
-本脚本不下单、不改 Render、不碰密钥。退出码永远 0，适合挂定时任务。
-日志写 /tmp/tw-watchdog.log。
+建议每分钟运行一次。工作台目录通过 TREND_WORKBENCH_DIR 配置，
+不再写死某一台电脑的 /home/... 路径。Render 服务自身不依赖本脚本。
 """
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -22,16 +16,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
-WORKBENCH_DIR = HOME / "workspace" / "trend-workbench-v2.0.0" / "趋势判断工作台"
-WORKBENCH_BASE = os.environ.get("TREND_WORKBENCH_URL", "http://127.0.0.1:43127")
+DEFAULT_DIRS = [
+    HOME / "workspace" / "trend-workbench-v2.0.0" / "趋势判断工作台",
+    HOME / "workspace" / "trend-workbench" / "趋势判断工作台",
+    HOME / "trend-workbench" / "趋势判断工作台",
+]
+WORKBENCH_DIR = Path(os.environ.get("TREND_WORKBENCH_DIR", "")).expanduser() if os.environ.get("TREND_WORKBENCH_DIR") else next(
+    (p for p in DEFAULT_DIRS if (p / "server.mjs").exists()), DEFAULT_DIRS[0]
+)
+WORKBENCH_BASE = os.environ.get("TREND_WORKBENCH_URL", "http://127.0.0.1:43127").rstrip("/")
+START_COMMAND = os.environ.get("TREND_WORKBENCH_START_COMMAND", "node server.mjs --port 43127")
 SENDER_PATH = Path(__file__).resolve().parent / "sender.py"
-LOG_PATH = Path("/tmp/tw-watchdog.log")
+LOG_PATH = Path(os.environ.get("TW_WATCHDOG_LOG", "/tmp/tw-watchdog.log"))
 
 
 def log(msg: str) -> None:
     line = f"[{datetime.now(timezone.utc).isoformat()}] {msg}"
     print(line, flush=True)
     try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with LOG_PATH.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
@@ -40,57 +43,74 @@ def log(msg: str) -> None:
 
 def health_ok() -> bool:
     try:
-        req = urllib.request.Request(
-            f"{WORKBENCH_BASE}/health", headers={"Accept": "application/json"})
+        req = urllib.request.Request(f"{WORKBENCH_BASE}/health", headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data.get("app") == "trend-workbench"
+        # 兼容不同版本工作台的健康响应字段。
+        return (data.get("app") == "trend-workbench" or
+                data.get("service") == "trend-workbench" or
+                data.get("status") == "ok")
     except Exception as e:
-        log(f"工作台 /health 不通（{e}）")
+        log(f"工作台 /health 不通（{type(e).__name__}: {e}）")
         return False
 
 
 def restart_workbench() -> bool:
-    log("工作台挂了，尝试重启")
-    log_path = Path("/tmp/tw-watchdog-restart.log")
-    try:
-        with log_path.open("a", encoding="utf-8") as f:
-            subprocess.Popen(
-                ["nohup", "node", "server.mjs", "--port", "43127"],
-                cwd=str(WORKBENCH_DIR), stdout=f, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, start_new_session=True)
-    except Exception as e:
-        log(f"重启失败（{e}）")
+    server_file = WORKBENCH_DIR / "server.mjs"
+    if not server_file.exists():
+        log(f"找不到工作台启动文件：{server_file}。请设置 TREND_WORKBENCH_DIR；不会盲目启动")
         return False
-    for _ in range(6):
+    log(f"工作台未就绪，尝试启动：{WORKBENCH_DIR}")
+    restart_log = Path(os.environ.get("TW_WORKBENCH_LOG", "/tmp/tw-workbench.log"))
+    try:
+        restart_log.parent.mkdir(parents=True, exist_ok=True)
+        with restart_log.open("a", encoding="utf-8") as f:
+            subprocess.Popen(
+                shlex.split(START_COMMAND), cwd=str(WORKBENCH_DIR),
+                stdout=f, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+    except Exception as e:
+        log(f"启动工作台失败（{type(e).__name__}: {e}）")
+        return False
+    for _ in range(8):
         time.sleep(5)
         if health_ok():
-            log("工作台已重启，/health 通了")
+            log("工作台启动成功，/health 已恢复")
             return True
-    log("工作台重启后 30 秒仍不通，下一轮再试")
+    log("启动后 40 秒仍未就绪；本轮不推信号，下轮继续检查")
     return False
 
 
 def run_sender() -> None:
     if not os.environ.get("SIGNAL_WEBHOOK_SECRET"):
-        log("未设置 SIGNAL_WEBHOOK_SECRET，sender 本轮不推送（只保活工作台）")
+        log("未设置 SIGNAL_WEBHOOK_SECRET：仅检查工作台，不发送信号")
+        return
+    if not health_ok():
+        log("工作台尚未就绪，本轮跳过信号采集")
         return
     try:
         proc = subprocess.run(
-            [sys.executable, str(SENDER_PATH)],
-            capture_output=True, text=True, timeout=120)
-        out = (proc.stdout or "") + (proc.stderr or "")
-        for line in out.strip().splitlines():
+            [sys.executable, str(SENDER_PATH)], capture_output=True,
+            text=True, timeout=180, check=False,
+        )
+        output = (proc.stdout or "") + (proc.stderr or "")
+        for line in output.strip().splitlines():
             log(f"sender：{line}")
+        if proc.returncode != 0:
+            log(f"sender 异常退出，exit={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        log("sender 超过 180 秒仍未完成；终止本轮，避免无限挂起")
     except Exception as e:
-        log(f"sender 运行失败（{e}）")
+        log(f"sender 运行失败（{type(e).__name__}: {e}）")
 
 
 def main() -> int:
     if not health_ok():
-        restart_workbench()
+        if not restart_workbench():
+            return 0
     else:
-        log("工作台在跑")
+        log("工作台运行正常")
     run_sender()
     return 0
 
