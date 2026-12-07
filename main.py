@@ -139,14 +139,29 @@ TG_OFF_BOTTOM_MAX = 35.0
 # 只要有一条不满足，就只做模拟 / 演练，绝不调用币安下单接口。
 # 用户原话是“先不下”，所以出厂状态就是 DRY_RUN=true，只演练不发单。
 BINANCE_FAPI_BASE = "https://fapi.binance.com"
-# 实盘白名单：只允许 BTCUSDT / ETHUSDT 永续。Meme BSC 土狗不在币安合约
+# 实盘白名单：BTC/ETH/SOL/XRP/DOGE 永续。Meme BSC 土狗不在币安合约
 # 上线，任何其他币一律不走实盘，只能记模拟单。
+# 步长与最小名义以币安合约实际规则为准（2026-12-07 核对）：
+# BTC 步长 0.001、最小名义 50 USDT；ETH 步长 0.001、最小名义 20 USDT；
+# SOL 步长 0.01、XRP 步长 0.1、DOGE 步长 1，最小名义都是 5 USDT。
+# 注意 ETH 步长是 0.001 不是 0.01（旧代码写 0.01 偏保守，已修正）。
 LIVE_ALLOWLIST: dict[str, dict[str, float]] = {
     "BTCUSDT": {"step": 0.001, "min_qty": 0.001},
-    "ETHUSDT": {"step": 0.01, "min_qty": 0.01},
+    "ETHUSDT": {"step": 0.001, "min_qty": 0.001},
+    "SOLUSDT": {"step": 0.01, "min_qty": 0.01},
+    "XRPUSDT": {"step": 0.1, "min_qty": 0.1},
+    "DOGEUSDT": {"step": 1, "min_qty": 1},
 }
-MIN_NOTIONAL_USDT = 5.0  # 币安合约最小名义价值（约 5 USDT）
-MAX_LEVERAGE = 5  # BTC/ETH 永续杠杆上限（5U 计划原定上限）
+# 各币最小名义价值（币安合约实际值，2026-12-07 核对；不在表里的币默认 5）。
+MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
+    "BTCUSDT": 50.0,
+    "ETHUSDT": 20.0,
+    "SOLUSDT": 5.0,
+    "XRPUSDT": 5.0,
+    "DOGEUSDT": 5.0,
+}
+MIN_NOTIONAL_USDT = 5.0  # 不在上表里的币的默认最小名义价值
+MAX_LEVERAGE = 5  # 永续杠杆上限（5U 计划原定上限）
 RISK_PER_TRADE = 0.01  # 单笔风险 = 本金的 1%
 # 本进程内已开实盘仓（单 worker 内存记录，最多 1 个）。服务重启即清空，
 # 不是持久账本；真正的持仓以币安账户为准，下单前仍会再次校验。
@@ -158,7 +173,10 @@ _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 # Authorization: Bearer <secret>，用 hmac.compare_digest 常量时间比较。
 # 未设该环境变量时端点直接关闭（503），绝不接受无密钥推送。
 # 密钥只从环境变量读，绝不写进代码、仓库、日志；日志里只记信号 id 和币种。
-WEBHOOK_ALLOWLIST = {"BTCUSDT", "ETHUSDT"}
+WEBHOOK_ALLOWLIST = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
+# 币种 -> fetch_trend() 返回的趋势字段名，供 webhook 校验与回执共用。
+_TREND_KEY = {"BTCUSDT": "btc", "ETHUSDT": "eth", "SOLUSDT": "sol",
+              "XRPUSDT": "xrp", "DOGEUSDT": "doge"}
 WEBHOOK_MAX_AGE_SECONDS = 300  # 信号时间戳超过 5 分钟视为过期
 WEBHOOK_DEDUP_SECONDS = 3600  # 同一 id 1 小时内重复推送只记一次
 BINANCE_VIP0_TAKER_RATE = 0.0005  # 仅作账户费率接口不可用时的参考值；实际费率以账户接口为准
@@ -218,11 +236,11 @@ def _round_down_qty(qty: float, step: float) -> float:
 def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     """按 5U 规则算出下单预览，不发任何请求、不记仓。
 
-    入参：symbol（BTCUSDT/ETHUSDT）、side（LONG/SHORT）、entry、stop、
-    tp1、tp2、equity_usdt（默认 5.0）。
+    入参：symbol（BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT）、side（LONG/SHORT）、entry、stop、
+    tp1、tp2、equity_usdt（默认 AI 资金上限）。
     校验：白名单、方向与止损/止盈顺序、RR >= 1:2（按 TP2 算）、
     单笔风险 1%、名义仓位 = 风险 / 止损幅度、数量按步长向下取整、
-    名义价值 >= 5 USDT、所需杠杆 <= 5x、TP1 能分出半仓。
+    名义价值 >= 该币最小名义（BTC 50、ETH 20、SOL/XRP/DOGE 5 USDT）、所需杠杆 <= 5x、TP1 能分出半仓。
     非白名单币（含所有 Meme BSC 土狗）直接返回 paper_only，
     理由写明“该币未在币安合约上线”。
     """
@@ -231,7 +249,7 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "paper_only": True, "executed": False,
                 "symbol": symbol or None,
                 "reason": f"{symbol or '未知币'} 未在币安合约白名单 "
-                          "(仅 BTCUSDT/ETHUSDT)，Meme BSC 土狗不在币安合约上线，"
+                          "(仅 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT)，Meme BSC 土狗不在币安合约上线，"
                           "币安上下不了，只能记模拟单"}
     side_raw = str(payload.get("side") or "LONG").strip().upper()
     if side_raw in ("LONG", "BUY"):
@@ -270,12 +288,13 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     step = LIVE_ALLOWLIST[symbol]["step"]
     qty = _round_down_qty(nominal / entry, step)
     notional = qty * entry
-    if qty <= 0 or notional < MIN_NOTIONAL_USDT:
+    min_notional = MIN_NOTIONAL_BY_SYMBOL.get(symbol, MIN_NOTIONAL_USDT)
+    if qty <= 0 or notional < min_notional:
         return {"ok": False, "paper_only": False, "symbol": symbol,
                 "reason": f"算出的数量 {qty} / 名义价值 {notional:.2f} USDT "
-                          f"低于币安合约最小名义价值 {MIN_NOTIONAL_USDT} USDT，"
-                          "本金太小开不了这单（5U 本金约 5 USDT 时 BTC/ETH 合约"
-                          "常因最小名义价值被挡，需等本金变大或止损更近）"}
+                          f"低于 {symbol} 币安合约最小名义价值 {min_notional} USDT，"
+                          "本金太小开不了这单（小本金时常因最小名义价值被挡，"
+                          "需等本金变大或止损更近）"}
     leverage_needed = nominal / equity if equity else 0.0
     if leverage_needed > MAX_LEVERAGE:
         return {"ok": False, "paper_only": False, "symbol": symbol,
@@ -555,7 +574,7 @@ _LAST_TREND_CLOSES: dict[str, dict[str, list[float]]] = {}
 
 
 def fetch_trend() -> dict[str, Any]:
-    """直调币安公开 K 线查 BTC/ETH 的 1h/4h，算 BTC 是否配合。
+    """直调币安公开 K 线查 BTC/ETH/SOL/XRP/DOGE 的 1h/4h，算 BTC 是否配合。
 
     无需 Key、无 Node、无本地服务。优先级 v1.3.2：
     1) api.binance.com/api/v3/klines，2) data-api.binance.vision/api/v3/klines，
@@ -564,7 +583,7 @@ def fetch_trend() -> dict[str, Any]:
     是因为下单在币安，价格与币安一致；OKX/Kraken 是币安在 Render 上
     被地区限制（451 / 418）时的兜底。
     四路都失败才跳过这步、记入 error，不停服务；此时 btc_cooperates
-    为 None，BTC/ETH 新单按保守规则不开。
+    为 None，各币新单按保守规则不开。
     BTC 配合规则不变：1h 最近收盘价高于 20 根前收盘价，且 4h 最近
     收盘价不低于 20 根前收盘价。
     """
@@ -574,6 +593,9 @@ def fetch_trend() -> dict[str, Any]:
         "btc_cooperates": None,
         "btc": {},
         "eth": {},
+        "sol": {},
+        "xrp": {},
+        "doge": {},
         "error": None,
     }
 
@@ -581,6 +603,9 @@ def fetch_trend() -> dict[str, Any]:
     _MAP = {
         "BTCUSDT": {"okx": "BTC-USDT", "kraken": "XBTUSD"},
         "ETHUSDT": {"okx": "ETH-USDT", "kraken": "ETHUSD"},
+        "SOLUSDT": {"okx": "SOL-USDT", "kraken": "SOLUSD"},
+        "XRPUSDT": {"okx": "XRP-USDT", "kraken": "XRPUSD"},
+        "DOGEUSDT": {"okx": "DOGE-USDT", "kraken": "DOGEUSD"},
     }
     _BAR = {"1h": {"okx": "1H", "kraken": "60"},
             "4h": {"okx": "4H", "kraken": "240"}}
@@ -672,7 +697,9 @@ def fetch_trend() -> dict[str, Any]:
         raise RuntimeError(f"四路 K 线都失败：{last_err}")
 
     try:
-        for symbol, key in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
+        for symbol, key in (("BTCUSDT", "btc"), ("ETHUSDT", "eth"),
+                            ("SOLUSDT", "sol"), ("XRPUSDT", "xrp"),
+                            ("DOGEUSDT", "doge")):
             h1_closes = closes(symbol, "1h")
             h4_closes = closes(symbol, "4h")
             _LAST_TREND_CLOSES[symbol] = {"1h": h1_closes, "4h": h4_closes}
@@ -706,7 +733,7 @@ def fetch_trend() -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 统一评分
 def unify(trend: dict, tg: dict) -> dict[str, Any]:
-    """把两路结果统一成一个格式，按共振打分排序（只剩 BTC/ETH 趋势 + TG）。
+    """把两路结果统一成一个格式，按共振打分排序（只剩五币趋势 + TG）。
 
     评分：过本源过滤 +50；每多一路来源 +30；TG 共振 +10；上限 100。
     可开单（eligible_to_open）要求：1h 与 4h 趋势同向，且 TG 拦截线未触发。
@@ -747,16 +774,23 @@ def unify(trend: dict, tg: dict) -> dict[str, Any]:
             if item.get(k) is None and base.get(k) is not None:
                 item[k] = base[k]
 
-    for key in ("btc", "eth"):
+    for key in ("btc", "eth", "sol", "xrp", "doge"):
         t = trend.get(key) or {}
         if t.get("aligned") and t.get("direction"):
             sym = t["symbol"]
+            # 做多要 BTC 配合：BTC 不配合（1h 涨、4h 跌）时，多单不列为可开，
+            # 这条是 AlphaTrader 的老规则，对所有币种一视同仁；做空不受这条限制。
+            # 注意：统一评分里拦住的只是“可开”标记，趋势方向本身仍会展示。
+            eligible = True
+            if t["direction"] == "LONG" and btc_ok is False:
+                eligible = False
             add(sym, "trend-klines",
                 {"direction": t["direction"],
                  "price": (t.get("h1") or {}).get("last")},
-                True, 50,
+                eligible, 50,
                 f"K 线：1h 与 4h 同向{t['direction']}，"
-                "止损/止盈按摆动高低点定，RR >= 1:2 才开")
+                "止损/止盈按摆动高低点定，RR >= 1:2 才开"
+                + ("；BTC 不配合，做多不开单" if not eligible else ""))
     for item in unified.values():
             tg = tg_by_symbol.get(item["symbol"])
             if not tg:
@@ -808,7 +842,7 @@ def _binance_commission_rate(symbol: str, use_cache: bool = True) -> dict[str, A
     """读取账户在指定 USDT-M 合约上的真实 Maker/Taker 费率，缓存 5 分钟。"""
     symbol = str(symbol or "").upper().strip()
     if symbol not in LIVE_ALLOWLIST:
-        raise ValueError("手续费读取目前只支持 BTCUSDT / ETHUSDT")
+        raise ValueError("手续费读取目前只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT")
     now = time.time()
     cached = _FEE_RATE_CACHE.get(symbol)
     if use_cache and cached and now - cached[0] < _FEE_CACHE_TTL_SECONDS:
@@ -885,7 +919,7 @@ def _check_fee_admin(x_admin_token: Optional[str]) -> Optional[JSONResponse]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.6.1")
+app = FastAPI(title="NEXUS QUANT", version="1.7.0")
 
 
 @app.get("/fees")
@@ -897,10 +931,10 @@ def get_binance_fees(
     auth_error = _check_fee_admin(x_admin_token)
     if auth_error:
         return auth_error
-    symbols = [symbol.upper().strip()] if symbol else ["BTCUSDT", "ETHUSDT"]
+    symbols = [symbol.upper().strip()] if symbol else ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"]
     if any(item not in LIVE_ALLOWLIST for item in symbols):
         return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT"
+            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT"
         })
     results = {}
     for item in symbols:
@@ -930,7 +964,7 @@ def get_binance_user_trades(
     symbol = str(symbol or "").upper().strip()
     if symbol not in LIVE_ALLOWLIST:
         return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT"
+            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT"
         })
     try:
         limit = int(limit)
@@ -1043,7 +1077,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
         "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "paper_only": live["paper_only"],
@@ -1079,6 +1113,8 @@ def signals() -> dict[str, Any]:
         "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "btc_cooperates": trend.get("btc_cooperates"),
         "trend": {"btc": trend.get("btc"), "eth": trend.get("eth"),
+                  "sol": trend.get("sol"), "xrp": trend.get("xrp"),
+                  "doge": trend.get("doge"),
                   "endpoint_used": trend.get("endpoint_used")},
         "counts": {
             "telegram": tg.get("counts"),
@@ -1108,7 +1144,7 @@ def signals() -> dict[str, Any]:
         "rules": {
             "risk_per_trade": "本金的 1%",
             "max_open_positions": 1,
-            "btc_eth": "止损/止盈按摆动高低点定，RR >= 1:2，可加杠杆（杠杆只是按风险倒推的倍数），TP1 卖一半，TP2 全平",
+            "trend": "BTC/ETH/SOL/XRP/DOGE 趋势单：1h 与 4h 同向、价格突破近期高/低点、止损/止盈按摆动高低点定，RR >= 1:2，可加杠杆（杠杆只是按风险倒推的倍数），TP1 卖一半，TP2 全平；做多要求 BTC 配合",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
         },
@@ -1239,7 +1275,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
         return {"ok": False,
                 "reason": f"已有 1 个实盘仓在持仓中（{list(_OPEN_LIVE_POSITIONS)}），"
                           "最多只持 1 仓，不开新单"}
-    key = "btc" if symbol == "BTCUSDT" else "eth"
+    key = _TREND_KEY.get(symbol, "btc")
     t = trend.get(key) or {}
     if trend.get("btc_cooperates") is None:
         return {"ok": False, "reason": "趋势 K 线拉取失败，BTC 趋势未知，保守不开单"}
@@ -1346,7 +1382,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     认证：请求头 X-Webhook-Secret 或 Authorization: Bearer <secret>，
     密钥是 Render 环境变量 SIGNAL_WEBHOOK_SECRET；未设则端点关闭（503），
     密钥不对则 401。密钥绝不进日志、绝不进返回值。
-    入参：symbol（仅 BTCUSDT/ETHUSDT）、direction（long/short）、
+    入参：symbol（仅 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT）、direction（long/short）、
     price（数字）、source（须为 trend-workbench）、ts（ISO 时间戳，
     超过 5 分钟视为过期）、id（唯一信号 id，1 小时内重复只记一次）。
     校验通过后按摆动高低点算止损/止盈（TP1=1R、TP2=2R），再走同一套
@@ -1366,7 +1402,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     if symbol not in WEBHOOK_ALLOWLIST:
         return JSONResponse(status_code=400,
                             content={"accepted": False, "status_code": 400,
-                                     "reason": f"symbol 只接受 BTCUSDT/ETHUSDT，收到 {symbol or '空'}"
+                                     "reason": f"symbol 只接受 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT，收到 {symbol or '空'}"
                                                "（Meme 币不在币安合约上线，下不了单）"})
     if str(payload.get("source") or "").strip() != "trend-workbench":
         return JSONResponse(status_code=400,
@@ -1438,9 +1474,9 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                      "btc_cooperates": trend.get("btc_cooperates"),
                      "eligible_to_open": True,
                      "short_trend_aligned":
-                         bool((trend.get("btc" if symbol == "BTCUSDT" else "eth") or {})
+                         bool((trend.get(_TREND_KEY.get(symbol, "btc")) or {})
                               .get("aligned") and
-                              (trend.get("btc" if symbol == "BTCUSDT" else "eth") or {})
+                              (trend.get(_TREND_KEY.get(symbol, "btc")) or {})
                               .get("direction") == "SHORT")}
     _WEBHOOK_CANDIDATES.append({**record, "mode": "awaiting_manual_confirmation",
                                 "executed": False})

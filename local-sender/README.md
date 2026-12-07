@@ -1,4 +1,4 @@
-# 本地推送器 — Trend Workbench 直推 Render（v1.5.1）
+# 本地推送器 — Trend Workbench 直推 Render（v1.7.0）
 
 本地 Muse/工作台必须先运行并提供 Trend Workbench 本地 API；本目录的 watchdog
 负责检查并尝试拉起工作台，sender 负责采集本地信号并推送到 Render。
@@ -25,14 +25,15 @@
 - Render 那边：Render 后台 → 你的 Web Service → Environment →
   Add Environment Variable，Key 填 `SIGNAL_WEBHOOK_SECRET`，
   Value 填你自己定的一个长随机字符串（比如 32 位以上的字母数字组合）。
-- 本地这边：运行脚本前在终端里设环境变量，不要写进文件：
+- 本地这边：同一个值只填进 Muse 的安全表单（custom.gongzuo 连接），
+  由 `~/workspace/custom-connectors/custom.gongzuo/bin/gongzuo.py` 在
+  发请求时注入 `X-Webhook-Secret` 请求头。sender.py 不再读环境变量
+  密钥，密钥原文不落盘、不进日志、不进聊天。
 
-```bash
-export SIGNAL_WEBHOOK_SECRET='你自己定的那个长随机字符串'
-```
-
-没设密钥时脚本直接退出，不发任何请求；Render 那边没设密钥时
-`/webhook/signal` 直接返回 503，端点是关闭的。
+没设密钥时 Render 的 `/webhook/signal` 直接返回 503，端点是关闭的；
+密钥对不上时返回 401。2026-12-07 16:18 CST 实测：Render 已设密钥，
+表单里存的串和 Render 的对不上，推过去被 401 拒了，正在等用户用
+Render 里的同一个串重新填表单。
 
 ## 怎么跑
 
@@ -44,17 +45,15 @@ python3 sender.py
 每轮只查一次、只在有信号时推送。没有信号、方向没变、1 小时内
 已经推过同一个币同一个方向时，都不重复推送。
 
-挂定时任务每 1 分钟跑一轮（跟 5U 模拟盘同频）：
+挂定时任务每 1 分钟跑一轮（跟 5U 模拟盘同频），密钥不再放进 crontab：
 
 ```bash
-* * * * * SIGNAL_WEBHOOK_SECRET='你自己定的那个长随机字符串' /usr/bin/python3 /home/hatch/workspace/render-signal-service/local-sender/sender.py >> /tmp/tw-sender.log 2>&1
+* * * * * /usr/bin/python3 /home/hatch/workspace/render-signal-service/local-sender/sender.py >> /tmp/tw-sender.log 2>&1
 ```
-
-注意：定时任务那行里的密钥只留在本机 crontab 里，绝不要提交到仓库。
 
 ## 信号规则（跟 Render 端同一套）
 
-- 只推 BTCUSDT / ETHUSDT，Meme 币不推（币安合约上没有，下不了单）。
+- 只推 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT，Meme 币不推（币安合约上没有，下不了单）。
 - 1 小时与 4 小时同向才算：1 小时最近收盘价高于 20 根前、4 小时
   最近收盘价不低于 20 根前 → 做多；反过来 → 做空。
 - 还要刚突破：做多要最新收盘价高于最近 20 根最高收盘价，
@@ -81,11 +80,12 @@ python3 sender.py
 下一轮定时任务再来。工作台本身 90 秒没窗口就自动退出，
 所以跑这个脚本前先确认工作台在跑。
 
-## 看门狗 watchdog.py（v1.5.1）
+## 看门狗 watchdog.py（v1.6.0）
 
 `watchdog.py` 每分钟跑一轮：先查工作台 `/health`，挂了就重启
 （`node server.mjs --port 43127`），再跑一轮 `sender.py`。
-密钥只从环境变量读，脚本里绝不写密钥；没设密钥时只保活工作台、不推送。
+密钥走 custom.gongzuo 连接器注入，不再从环境变量读；没配好连接器时
+只保活工作台，推送会失败并记日志，不崩溃。
 工作台目录不再写死在某台电脑上。首次运行时可设置：
 
 ```bash
@@ -93,10 +93,10 @@ export TREND_WORKBENCH_DIR="$HOME/workspace/trend-workbench-v2.0.0/趋势判断�
 export TREND_WORKBENCH_URL="http://127.0.0.1:43127"
 ```
 
-挂定时任务（每 1 分钟，路径按你实际解压位置修改；密钥只放本机环境变量）：
+挂定时任务（每 1 分钟，路径按你实际解压位置修改）：
 
 ```bash
-* * * * * TREND_WORKBENCH_DIR="$HOME/workspace/trend-workbench-v2.0.0/趋势判断工作台" SIGNAL_WEBHOOK_SECRET='本机设置的同一密钥' /usr/bin/python3 /实际项目路径/local-sender/watchdog.py >> /tmp/tw-watchdog.log 2>&1
+* * * * * TREND_WORKBENCH_DIR="$HOME/workspace/trend-workbench-v2.0.0/趋势判断工作台" /usr/bin/python3 /实际项目路径/local-sender/watchdog.py >> /tmp/tw-watchdog.log 2>&1
 ```
 
 ## 已知问题：live K 线会挂起（2026-12-07 12:35 CST 实测）
@@ -110,7 +110,7 @@ export TREND_WORKBENCH_URL="http://127.0.0.1:43127"
 兜底不变：Render 本来每分钟就自己拉一次 BTC 趋势，不靠本地推
 也能出信号，本地推只是多一路。
 
-## v1.5.1 可靠性改进
+## v1.6.0 可靠性改进
 
 - Render Webhook 推送增加最多 3 次短间隔重试；4xx 不盲目重试。
 - 网络超时/5xx 时把信号暂存到 `pending-signals.json`，下一轮 watchdog 继续补送。

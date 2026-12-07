@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""本地 Trend Workbench 直推 Render 的推送器（v1.5.1）。
+"""本地 Trend Workbench 直推 Render 的推送器（v1.7.0）。
 
 只做一件事：每轮查本地工作台的 BTC/ETH 1h/4h K 线，1h 与 4h 同向
 且价格刚突破最近 20 根摆动高/低点时，才把信号推给 Render 的
 POST /webhook/signal。不经过 Telegram 中转下单。
 
-认证：密钥只从环境变量 SIGNAL_WEBHOOK_SECRET 读，绝不写进代码、
-绝不打印、绝不写进日志。没设密钥就直接退出，不发任何请求。
+认证：密钥存在 Secure Vault 的 custom.gongzuo 连接里，推送时由
+~/workspace/custom-connectors/custom.gongzuo/bin/gongzuo.py 经
+dynamic_credentials 以 X-Webhook-Secret 请求头注入。sender 本身
+不读、不存、不打印密钥原文，也不再需要环境变量
+SIGNAL_WEBHOOK_SECRET。连接器没配好时只记日志、不推送、不崩溃。
 
 去重：同一币 + 同一方向，1 小时内只发一次；方向变了才发新的。
 状态记在同目录的 sender-state.json 里（只有币、方向、时间，没有密钥）。
@@ -17,9 +20,9 @@ POST /webhook/signal。不经过 Telegram 中转下单。
 
 import json
 import os
+import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,12 +32,14 @@ RENDER_WEBHOOK_URL = os.environ.get(
     "RENDER_WEBHOOK_URL",
     "https://gongzuo-d1fc.onrender.com/webhook/signal",
 )
+HELPER = (Path(__file__).resolve().parent.parent.parent
+          / "custom-connectors" / "custom.gongzuo" / "bin" / "gongzuo.py")
 STATE_PATH = Path(__file__).resolve().parent / "sender-state.json"
 PENDING_PATH = Path(__file__).resolve().parent / "pending-signals.json"
 DEDUP_SECONDS = 3600
 PENDING_MAX_AGE_SECONDS = 240  # Render webhook 5 分钟过期，提前 1 分钟丢弃
 POST_RETRIES = 3
-SYMBOLS = ("BTCUSDT", "ETHUSDT")
+SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
 
 
 def log(msg: str) -> None:
@@ -126,9 +131,15 @@ def save_state(state: dict) -> None:
                           encoding="utf-8")
 
 
-def post_signal(symbol: str, direction: str, price: float, secret: str,
+def post_signal(symbol: str, direction: str, price: float,
                 body_override: dict | None = None) -> dict:
-    """推给 Render。密钥只放在请求头里，不进请求体、不进日志。"""
+    """推给 Render。实际发请求的是 custom.gongzuo 的 helper，密钥由
+    Secure Vault 在请求时注入请求头，sender 不接触密钥原文。
+
+    helper 2xx 时把 Render 的 JSON 打到 stdout；HTTP 错误时把 JSON
+    打到 stderr 并以 1 退出。4xx 是配置/校验问题（密钥不对、信号过
+    期、重复），直接返回不重试；5xx/网络问题抛异常，由调用方重试。
+    """
     now = datetime.now(timezone.utc)
     body = body_override or {
         "symbol": symbol,
@@ -140,28 +151,40 @@ def post_signal(symbol: str, direction: str, price: float, secret: str,
         "created_at": now.timestamp(),
     }
     body = {k: v for k, v in body.items() if k != "created_at"}
-    data = json.dumps(body).encode("utf-8")
+    if not HELPER.exists():
+        raise RuntimeError(f"推送 helper 不存在：{HELPER}，请先建 custom.gongzuo 连接器")
+    cmd = [sys.executable, str(HELPER), "push",
+           "--symbol", str(body["symbol"]),
+           "--direction", str(body["direction"]),
+           "--price", str(body["price"]),
+           "--ts", str(body["ts"]),
+           "--id", str(body["id"])]
     last_error = None
     for attempt in range(POST_RETRIES):
-        req = urllib.request.Request(
-            RENDER_WEBHOOK_URL, data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Webhook-Secret": secret},
-        )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-                result.setdefault("http_status", resp.status)
-                return result
-        except urllib.error.HTTPError as e:
-            # 4xx 是配置/校验问题，重试不会解决；5xx 可以短暂重试。
-            detail = e.read().decode("utf-8", errors="replace")[:500]
-            if 400 <= e.code < 500:
-                return {"accepted": False, "http_status": e.code,
-                        "reason": detail or str(e)}
-            last_error = RuntimeError(f"HTTP {e.code}: {detail}")
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+        except (OSError, subprocess.TimeoutExpired) as e:
             last_error = e
+            if attempt + 1 < POST_RETRIES:
+                delay = 2 ** attempt
+                log(f"推送 helper 调用失败，第 {attempt + 1} 次重试，{delay}s 后再试：{last_error}")
+                time.sleep(delay)
+            continue
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        try:
+            result = json.loads(out or err or "{}")
+        except ValueError:
+            result = {"detail": (out or err or f"helper exit {proc.returncode}")[:500]}
+        if proc.returncode == 0:
+            result.setdefault("http_status", 200)
+            return result
+        status = int(result.get("http_status") or 0)
+        if 400 <= status < 500:
+            return {"accepted": False, "http_status": status,
+                    "reason": str(result.get("detail") or result)[:500]}
+        last_error = RuntimeError(f"HTTP {status or proc.returncode}: "
+                                  f"{str(result.get('detail') or result)[:300]}")
         if attempt + 1 < POST_RETRIES:
             delay = 2 ** attempt
             log(f"Render 推送暂时失败，第 {attempt + 1} 次重试，{delay}s 后再试：{last_error}")
@@ -183,7 +206,7 @@ def save_pending(rows: list[dict]) -> None:
     tmp.replace(PENDING_PATH)
 
 
-def flush_pending(secret: str, state: dict, now: float) -> int:
+def flush_pending(state: dict, now: float) -> int:
     """重试本地暂存的未送达信号；只保留 Render 仍会接受的新鲜信号。"""
     rows = load_pending()
     keep, delivered = [], 0
@@ -194,7 +217,7 @@ def flush_pending(secret: str, state: dict, now: float) -> int:
             continue
         try:
             result = post_signal(item["symbol"], item["direction"],
-                                 float(item["price"]), secret, body_override=item)
+                                 float(item["price"]), body_override=item)
         except Exception as e:
             log(f"暂存信号 {item.get('id', '?')} 仍未送达：{e}")
             keep.append(item)
@@ -213,13 +236,11 @@ def flush_pending(secret: str, state: dict, now: float) -> int:
 
 
 def main() -> int:
-    secret = os.environ.get("SIGNAL_WEBHOOK_SECRET")
-    if not secret:
-        log("未设置 SIGNAL_WEBHOOK_SECRET，不推送，退出")
-        return 0
+    if not HELPER.exists():
+        log(f"推送 helper 不存在：{HELPER}，本轮不推送，只检查信号")
     state = load_state()
     now = time.time()
-    sent = flush_pending(secret, state, now)
+    sent = flush_pending(state, now)
     pending = load_pending()
     pending_keys = {(x.get("symbol"), x.get("direction")) for x in pending}
     for symbol in SYMBOLS:
@@ -240,7 +261,7 @@ def main() -> int:
             log(f"{symbol} {sig['direction']}：已有同方向信号待补送，避免重复入队")
             continue
         try:
-            result = post_signal(symbol, sig["direction"], sig["price"], secret)
+            result = post_signal(symbol, sig["direction"], sig["price"])
         except Exception as e:
             # 网络暂时中断时先落盘，后续 watchdog 周期继续补送；超过 4 分钟自动过期。
             stamp = datetime.now(timezone.utc)

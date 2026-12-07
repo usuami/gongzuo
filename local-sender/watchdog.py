@@ -83,8 +83,10 @@ def restart_workbench() -> bool:
 
 
 def run_sender() -> None:
-    if not os.environ.get("SIGNAL_WEBHOOK_SECRET"):
-        log("未设置 SIGNAL_WEBHOOK_SECRET：仅检查工作台，不发送信号")
+    helper = (Path(__file__).resolve().parent.parent.parent
+              / "custom-connectors" / "custom.gongzuo" / "bin" / "gongzuo.py")
+    if not helper.exists():
+        log("custom.gongzuo 连接器未建：仅检查工作台，不发送信号")
         return
     if not health_ok():
         log("工作台尚未就绪，本轮跳过信号采集")
