@@ -39,8 +39,33 @@ PENDING_PATH = Path(__file__).resolve().parent / "pending-signals.json"
 DEDUP_SECONDS = 3600
 PENDING_MAX_AGE_SECONDS = 240  # Render webhook 5 分钟过期，提前 1 分钟丢弃
 POST_RETRIES = 3
-SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
+# Default ALL follows Render's live OKX USDT-SWAP universe. Scan a rotating
+# batch each run to avoid hundreds of local Workbench requests every minute.
+_SYMBOLS_ENV = os.environ.get("TREND_SYMBOLS", "ALL").strip()
+SYMBOL_SCAN_BATCH = max(1, min(100, int(os.environ.get("SYMBOL_SCAN_BATCH", "20"))))
+LEGACY_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
 
+
+
+def scan_symbols(state: dict) -> list[str]:
+    if _SYMBOLS_ENV.upper() != "ALL":
+        return [x.strip().upper() for x in _SYMBOLS_ENV.split(",") if x.strip()]
+    base = RENDER_WEBHOOK_URL.rsplit("/webhook/signal", 1)[0]
+    try:
+        data = _get_json(base + "/market/universe", timeout=20)
+        universe = sorted(set(data.get("symbols") or []))
+        if not data.get("ok") or not universe:
+            raise ValueError(data.get("error") or "Render 市场列表为空")
+        cursor = int(state.get("__universe_cursor__", 0) or 0) % len(universe)
+        batch = universe[cursor:cursor + SYMBOL_SCAN_BATCH]
+        if len(batch) < SYMBOL_SCAN_BATCH:
+            batch += universe[:SYMBOL_SCAN_BATCH-len(batch)]
+        state["__universe_cursor__"] = (cursor + SYMBOL_SCAN_BATCH) % len(universe)
+        log(f"动态币池 {len(universe)} 个 OKX USDT 永续，本轮轮询 {len(batch)} 个")
+        return batch
+    except Exception as exc:
+        log(f"无法读取 Render 动态币池，暂时回退五个主流币：{exc}")
+        return list(LEGACY_SYMBOLS)
 
 def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
@@ -243,7 +268,7 @@ def main() -> int:
     sent = flush_pending(state, now)
     pending = load_pending()
     pending_keys = {(x.get("symbol"), x.get("direction")) for x in pending}
-    for symbol in SYMBOLS:
+    for symbol in scan_symbols(state):
         try:
             sig = check_symbol(symbol)
         except Exception as e:
