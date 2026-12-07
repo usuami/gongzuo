@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.5.0**。两路信号源：币安公开 K 线（BTC/ETH 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.5.1**。两路信号源：币安公开 K 线（BTC/ETH 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.5.1 改进推送可靠性：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -101,10 +101,10 @@ v1.4.0 把 MemeRadar / AVE BSC 热榜那路整个移除了：不拉 AVE 热榜�
 | `GET /paper` | 只读当前模拟盘账本 `paper-trading-5u.md` 的状态（Render 上账本不存在则返回空仓） |
 | `POST /trade/dry-run` | 演练下单，只算预览，不发单 |
 | `POST /trade/live` | 实盘下单入口，默认被挡住（见上） |
-| `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.5.0），密钥认证，默认纸面模式 |
+| `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.5.1），密钥认证，默认纸面模式 |
 | `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.5.0，见下） |
 
-## Webhook 直推（v1.5.0，本地工作台 → Render，不经 Telegram）
+## Webhook 直推（v1.5.1，本地工作台 → Render，不经 Telegram）
 
 本地工作台出信号后，不用等 Render 每分钟去拉 K 线、也不用经过 TG 频道，
 直接推给 Render。推送器在 `local-sender/` 里（`sender.py` + `README.md`，
@@ -207,3 +207,8 @@ Render 建一个 **Web Service**，选 **512 MB** 实例，Python 环境，单�
 - 默认不下币安真单、不连钱包、不花真钱、不读不存币安 API Key / Secret，不实现提现。**v1.4.0 的下单函数已实现，但默认 `LIVE_TRADING=false` + `DRY_RUN=true`，出厂就是只演练不发单；只有用户自己在 Render 改了这两个开关并填了币安 Key 才会真发单。**
 - 不需要用户电脑：两路检查都在服务端跑，用户的 iPhone 只需要打开服务地址看结果。
 - 不承诺收益：没有合格信号时就空仓等待，`eligible_to_open` 为空是正常结果。
+
+
+## v1.5.1 本地信号链路说明
+
+Muse/Trend Workbench 必须实际启动并产生本地行情/信号；watchdog 只能监控并尝试启动工作台，不能在电脑关机或网络断开时替代它。sender 推送失败时会暂存信号并在后续周期补送，最长 4 分钟；Render 超过 5 分钟的信号仍会拒绝。Render 自身公开行情轮询与模拟盘独立运行，不依赖本地 Muse。
