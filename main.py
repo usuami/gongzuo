@@ -65,6 +65,7 @@ SIGNAL_WEBHOOK_SECRET（HMAC 常量时间比较），未设则端点关闭（503
 
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
@@ -77,7 +78,7 @@ from typing import Any, Optional
 
 import requests
 from fastapi import Body, FastAPI, Header, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -103,6 +104,27 @@ LEDGER_PATH = os.environ.get(
     "PAPER_LEDGER",
     str(Path.home() / "workspace/paper-trading-5u.md"),
 )
+
+# AI 资金授权上限：不是交易所账户余额，而是 AI 在本系统内可用于计算仓位的额度。
+# 默认 15 USDT 仅为模拟盘初始值；实盘前仍必须读取币安真实可用余额并取两者较小值。
+def _initial_ai_capital() -> float:
+    try:
+        value = float(os.environ.get("AI_CAPITAL_USDT", "15"))
+        return value if 0.01 <= value <= 100000 else 15.0
+    except (TypeError, ValueError):
+        return 15.0
+
+AI_SETTINGS_PATH = Path(os.environ.get(
+    "NEXUS_SETTINGS_PATH", str(Path.home() / "workspace/nexus-settings.json")
+))
+_AI_CAPITAL_USDT = _initial_ai_capital()
+try:
+    _saved_settings = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8"))
+    _saved_capital = float(_saved_settings.get("ai_capital_usdt", _AI_CAPITAL_USDT))
+    if 0.01 <= _saved_capital <= 100000:
+        _AI_CAPITAL_USDT = _saved_capital
+except (OSError, ValueError, TypeError, AttributeError):
+    pass
 
 # Telegram 过滤线（2026-12-07 用户确认：TG 只做过滤/否决和共振）
 TG_FUNDING_MAX_ABS = 0.001
@@ -221,7 +243,8 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     stop = _f(payload.get("stop"))
     tp1 = _f(payload.get("tp1"))
     tp2 = _f(payload.get("tp2"))
-    equity = _f(payload.get("equity_usdt"), 5.0)
+    equity_requested = _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT)
+    equity = min(equity_requested, _AI_CAPITAL_USDT) if equity_requested and equity_requested > 0 else None
     if entry is None or stop is None or tp1 is None or tp2 is None \
             or equity is None or entry <= 0 or stop <= 0 \
             or tp1 <= 0 or tp2 <= 0 or equity <= 0:
@@ -265,6 +288,8 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
         "ok": True, "paper_only": False, "symbol": symbol, "side": side,
         "binance_side": binance_side, "entry": entry, "stop": stop,
         "tp1": tp1, "tp2": tp2, "equity_usdt": equity,
+        "ai_capital_usdt": _AI_CAPITAL_USDT,
+        "capital_capped": bool(equity_requested and equity_requested > _AI_CAPITAL_USDT),
         "risk_usdt": round(risk_usdt, 4),
         "stop_distance_pct": round(stop_frac * 100, 4),
         "reward_risk": round(rr, 2),
@@ -778,7 +803,76 @@ def unify(trend: dict, tg: dict) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="render-signal-service", version="1.5.0")
+app = FastAPI(title="NEXUS QUANT", version="1.6.0")
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard() -> HTMLResponse:
+    """NEXUS QUANT dashboard; data is loaded from the real API endpoints."""
+    page = Path(__file__).with_name("dashboard.html")
+    if not page.exists():
+        return HTMLResponse("NEXUS dashboard file missing", status_code=500)
+    return HTMLResponse(page.read_text(encoding="utf-8"))
+
+
+@app.get("/settings")
+def get_settings() -> dict[str, Any]:
+    live = _live_trading_status()
+    return {
+        "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
+        "risk_per_trade": RISK_PER_TRADE,
+        "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
+        "max_leverage": MAX_LEVERAGE,
+        "max_open_positions": 1,
+        "mode": "LIVE" if live["live_trading"] else "PAPER",
+        "live_trading": live["live_trading"],
+        "live_trading_reason": live["reason"],
+        "settings_persistence_note": "Render 重启后保留设置需要将 NEXUS_SETTINGS_PATH 指向持久磁盘；否则可通过 AI_CAPITAL_USDT 环境变量设定部署默认值。",
+    }
+
+
+@app.post("/settings")
+def update_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    """Change AI capital allocation. Protected by NEXUS_ADMIN_TOKEN."""
+    admin_token = os.environ.get("NEXUS_ADMIN_TOKEN", "")
+    if not admin_token:
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "设置接口尚未启用。请先在 Render 环境变量设置 NEXUS_ADMIN_TOKEN。"
+        })
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    try:
+        value = float((payload or {}).get("ai_capital_usdt"))
+    except (TypeError, ValueError):
+        value = 0
+    if not math.isfinite(value) or not 0.01 <= value <= 100000:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "AI 可用资金必须在 0.01 至 100000 USDT 之间"
+        })
+    global _AI_CAPITAL_USDT
+    _AI_CAPITAL_USDT = round(value, 4)
+    try:
+        AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = AI_SETTINGS_PATH.with_suffix(AI_SETTINGS_PATH.suffix + ".tmp")
+        tmp.write_text(json.dumps({"ai_capital_usdt": _AI_CAPITAL_USDT,
+                                   "updated_at": _now_iso()}, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(AI_SETTINGS_PATH)
+        persisted = True
+        persistence_error = None
+    except OSError as exc:
+        persisted = False
+        persistence_error = str(exc)
+    return {
+        "ok": True,
+        "ai_capital_usdt": _AI_CAPITAL_USDT,
+        "risk_per_trade": RISK_PER_TRADE,
+        "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
+        "persisted": persisted,
+        "persistence_error": persistence_error,
+        "note": "该额度是 AI 授权上限，不代表币安账户真实余额。实盘前必须再校验交易所可用余额。"
+    }
 
 
 @app.get("/health")
@@ -787,7 +881,9 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.5.0",
+        "version": "1.6.0",
+        "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
+        "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "paper_only": live["paper_only"],
         "live_trading": live["live_trading"],
         "live_trading_requested": live["live_trading_requested"],
@@ -817,6 +913,8 @@ def signals() -> dict[str, Any]:
     ]
     resp: dict[str, Any] = {
         "generated_at_utc": _now_iso(),
+        "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
+        "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "btc_cooperates": trend.get("btc_cooperates"),
         "trend": {"btc": trend.get("btc"), "eth": trend.get("eth"),
                   "endpoint_used": trend.get("endpoint_used")},
@@ -1005,7 +1103,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     order_payload = {
         "symbol": symbol, "side": direction, "entry": entry,
         "stop": swing["stop"], "tp1": swing["tp1"], "tp2": swing["tp2"],
-        "equity_usdt": _f(payload.get("equity_usdt"), 5.0),
+        "equity_usdt": _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT),
     }
     preview = _build_order_preview(order_payload)
     if not preview.get("ok"):
@@ -1035,7 +1133,8 @@ def trade_dry_run(payload: dict = Body(...)) -> dict[str, Any]:
 
 
 @app.post("/trade/live")
-def trade_live(payload: dict = Body(...)) -> dict[str, Any]:
+def trade_live(payload: dict = Body(...),
+               x_trade_confirmation_token: Optional[str] = Header(default=None)) -> dict[str, Any]:
     """实盘下单入口：默认被挡住。
 
     只有同时满足才真发单：LIVE_TRADING=true 且 DRY_RUN=false 且
@@ -1046,7 +1145,17 @@ def trade_live(payload: dict = Body(...)) -> dict[str, Any]:
     绝不发单。非白名单币永远只记模拟。
     """
     payload = payload or {}
+    confirm_token = os.environ.get("NEXUS_TRADE_CONFIRMATION_TOKEN", "")
+    if not confirm_token or not x_trade_confirmation_token or not hmac.compare_digest(
+            x_trade_confirmation_token, confirm_token):
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False,
+                "reason": "实盘确认凭证未配置或不正确；真实下单接口保持锁定。"}
     side = str(payload.get("side") or "LONG").strip().upper()
+    if payload.get("manual_confirmation") is not True:
+        return {"executed": False, "dry_run": _dry_run_enabled(),
+                "sent_to_binance": False,
+                "reason": "缺少人工确认：实盘订单必须由用户明确提交 manual_confirmation=true，自动信号不能直接触发实盘。"}
     if payload.get("eligible_to_open") is not True:
         return {"executed": False, "dry_run": _dry_run_enabled(),
                 "sent_to_binance": False,
@@ -1119,14 +1228,15 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
         return JSONResponse(status_code=400,
                             content={"accepted": False, "status_code": 400,
                                      "reason": f"信号时间戳已过期 {age:.0f} 秒（超过 5 分钟），不开单"})
+    # 先完成行情校验，再登记去重。若行情接口临时异常导致请求 5xx，
+    # 本地发送器可以安全重试，不会被“提前记为已收到”永久吞掉。
+    trend = fetch_trend()
+    check = _validate_webhook_signal(payload, trend)
     _WEBHOOK_SEEN_IDS[signal_id] = now
     # 清掉 1 小时以上的去重记录，避免内存一直涨。
     for old_id in [k for k, v in _WEBHOOK_SEEN_IDS.items()
                    if now - v >= WEBHOOK_DEDUP_SECONDS]:
         _WEBHOOK_SEEN_IDS.pop(old_id, None)
-
-    trend = fetch_trend()
-    check = _validate_webhook_signal(payload, trend)
     if not check.get("ok"):
         return {"accepted": False, "status_code": 200, "symbol": symbol,
                 "signal_id": signal_id, "direction": str(payload.get("direction") or "").upper(),
@@ -1156,6 +1266,8 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                 "mode": "paper", "sent_to_binance": False, "executed": False,
                 "reason": f"纸面模式：{live['reason']}，只记录候选，未发真单",
                 **record}
+    # 即使部署环境误开启实盘，自动 webhook 也只生成待人工审核的订单预览，
+    # 不允许外部信号绕过用户确认直接下单。
     order_payload = {**check["order_payload"],
                      "btc_cooperates": trend.get("btc_cooperates"),
                      "eligible_to_open": True,
@@ -1164,11 +1276,11 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                               .get("aligned") and
                               (trend.get("btc" if symbol == "BTCUSDT" else "eth") or {})
                               .get("direction") == "SHORT")}
-    result = execute_live_order(order_payload)
-    _WEBHOOK_CANDIDATES.append({**record, "mode": "live",
-                                "executed": bool(result.get("executed"))})
+    _WEBHOOK_CANDIDATES.append({**record, "mode": "awaiting_manual_confirmation",
+                                "executed": False})
     del _WEBHOOK_CANDIDATES[:-20]
     return {"accepted": True, "duplicate": False, "status_code": 200,
-            "mode": "live", "sent_to_binance": bool(result.get("sent_to_binance")),
-            "executed": bool(result.get("executed")),
-            "live_result": result, **record}
+            "mode": "awaiting_manual_confirmation", "sent_to_binance": False,
+            "executed": False,
+            "reason": "信号已通过风控并生成预览，但 webhook 不会自动实盘下单；必须由用户单独人工确认。",
+            "order_preview": order_payload, **record}
