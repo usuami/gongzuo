@@ -73,3 +73,25 @@ python3 sender.py
 脚本只记一条日志就正常退出，不死循环、不重试、不发信号，
 下一轮定时任务再来。工作台本身 90 秒没窗口就自动退出，
 所以跑这个脚本前先确认工作台在跑。
+
+## 看门狗 watchdog.py（v1.5.0 补丁，2026-12-07 12:35 CST）
+
+`watchdog.py` 每分钟跑一轮：先查工作台 `/health`，挂了就重启
+（`node server.mjs --port 43127`），再跑一轮 `sender.py`。
+密钥只从环境变量读，脚本里绝不写密钥；没设密钥时只保活工作台、不推送。
+挂定时任务（每 1 分钟，密钥由用户自己填进本机 crontab，绝不提交到仓库）：
+
+```bash
+* * * * * SIGNAL_WEBHOOK_SECRET='你自己定的那个长随机字符串' /usr/bin/python3 /home/hatch/workspace/render-signal-service/local-sender/watchdog.py >> /tmp/tw-watchdog.log 2>&1
+```
+
+## 已知问题：live K 线会挂起（2026-12-07 12:35 CST 实测）
+
+本机上 `/api/candles` 会挂起超过 25 秒（工作台现拉币安行情，
+本机到币安的路由不稳），`sender.py` 原先只用这一路、15 秒超时，
+等于每轮都失败、永远推不出信号。已改成：live 失败就退到
+`/api/cached-candles`，但缓存必须够新鲜才用（1h 最多 2 小时旧、
+4h 最多 5 小时旧），太旧就拒推，绝不拿几小时前的旧突破当刚发生的
+信号推。实测当时缓存最后根已是 2.6 小时前，所以被正确拒推。
+兜底不变：Render 本来每分钟就自己拉一次 BTC 趋势，不靠本地推
+也能出信号，本地推只是多一路。

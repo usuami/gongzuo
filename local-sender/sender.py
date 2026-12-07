@@ -44,13 +44,40 @@ def _get_json(url: str, timeout: int = 15) -> dict:
 
 
 def fetch_closes(symbol: str, interval: str) -> list[float]:
-    """从本地工作台拉 K 线，返回按时间正序的收盘价列表。"""
-    url = (f"{WORKBENCH_BASE}/api/candles?market=crypto&symbol={symbol}"
-           f"&interval={interval}&limit=120")
-    data = _get_json(url)
-    closes = [float(c["close"]) for c in data.get("candles", [])]
+    """从本地工作台拉 K 线，返回按时间正序的收盘价列表。
+
+    2026-12-07 12:34 CST 实测：/api/candles 在本机上会挂起超过 25 秒
+    （工作台要现拉币安行情，本机到币安的路由不稳），sender 的 15 秒
+    超时每次都会失败，等于永远推不出信号。所以先试 live，失败就退到
+    /api/cached-candles（本地已存历史，快），但缓存必须够新鲜才用：
+    1h 允许最后根 K 线最多 2 小时旧、4h 最多 5 小时旧，超过就当失败，
+    绝不拿几小时前的旧突破当成刚发生的信号往 Render 推。
+    """
+    live_url = (f"{WORKBENCH_BASE}/api/candles?market=crypto&symbol={symbol}"
+                f"&interval={interval}&limit=120")
+    try:
+        data = _get_json(live_url, timeout=15)
+        closes = [float(c["close"]) for c in data.get("candles", [])]
+        if len(closes) >= 21:
+            return closes
+        raise ValueError(f"live K 线不足 21 根（{len(closes)} 根）")
+    except Exception as e:
+        log(f"{symbol} {interval}：live 拉取失败（{e}），改试缓存 K 线")
+    cached_url = (f"{WORKBENCH_BASE}/api/cached-candles?market=crypto&symbol={symbol}"
+                  f"&interval={interval}&limit=120")
+    data = _get_json(cached_url, timeout=10)
+    candles = data.get("candles", [])
+    closes = [float(c["close"]) for c in candles]
     if len(closes) < 21:
-        raise ValueError(f"{symbol} {interval} K 线不足 21 根（{len(closes)} 根）")
+        raise ValueError(f"{symbol} {interval} 缓存 K 线不足 21 根（{len(closes)} 根）")
+    max_age = 7200 if interval == "1h" else 18000
+    last_time = candles[-1].get("time")
+    if last_time is not None:
+        age = time.time() - float(last_time)
+        if age > max_age:
+            raise ValueError(
+                f"{symbol} {interval} 缓存太旧（最后根 {age / 3600:.1f} 小时前），不用")
+        log(f"{symbol} {interval}：用缓存 K 线，最后根 {age / 60:.0f} 分钟前")
     return closes
 
 
