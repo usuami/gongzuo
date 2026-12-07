@@ -161,7 +161,9 @@ _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 WEBHOOK_ALLOWLIST = {"BTCUSDT", "ETHUSDT"}
 WEBHOOK_MAX_AGE_SECONDS = 300  # 信号时间戳超过 5 分钟视为过期
 WEBHOOK_DEDUP_SECONDS = 3600  # 同一 id 1 小时内重复推送只记一次
-WEBHOOK_FEE_RATE = 0.0010  # 币安 VIP0 吃单进出合计：0.05% + 0.05% = 0.10% 名义价值
+BINANCE_VIP0_TAKER_RATE = 0.0005  # 仅作账户费率接口不可用时的参考值；实际费率以账户接口为准
+_FEE_RATE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_FEE_CACHE_TTL_SECONDS = 300
 # 已见过的 webhook 信号 id -> 收到时间（秒）。只做 1 小时去重，服务重启即清空。
 _WEBHOOK_SEEN_IDS: dict[str, float] = {}
 # 最近接受的 webhook 候选（纸面模式也记），最多保留 20 条，供 /signals 展示。
@@ -307,9 +309,8 @@ def _binance_futures_signed_request(method: str, path: str,
                                     params: dict[str, Any]) -> dict[str, Any]:
     """向币安 USDT 合约（fapi）发 HMAC-SHA256 签名请求。
 
-    只在 execute_live_order() 的实盘路径里调用。Key/Secret 只从环境变量
-    读，绝不写进代码、日志或返回值；日志里只记接口路径和币种。
-    提现接口不存在，本函数只调 /fapi/v1/leverage 和 /fapi/v1/order。
+    供币安 USDT 合约签名接口使用。Key/Secret 只从环境变量读取，绝不写进
+    代码、日志或返回值。手续费读取只需要 API Key 的读取权限；本服务不实现提现。
     """
     api_key = os.environ.get("BINANCE_API_KEY", "")
     api_secret = os.environ.get("BINANCE_API_SECRET", "")
@@ -802,8 +803,169 @@ def unify(trend: dict, tg: dict) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------- 币安真实手续费读取（只读）
+def _binance_commission_rate(symbol: str, use_cache: bool = True) -> dict[str, Any]:
+    """读取账户在指定 USDT-M 合约上的真实 Maker/Taker 费率，缓存 5 分钟。"""
+    symbol = str(symbol or "").upper().strip()
+    if symbol not in LIVE_ALLOWLIST:
+        raise ValueError("手续费读取目前只支持 BTCUSDT / ETHUSDT")
+    now = time.time()
+    cached = _FEE_RATE_CACHE.get(symbol)
+    if use_cache and cached and now - cached[0] < _FEE_CACHE_TTL_SECONDS:
+        return {**cached[1], "cached": True}
+    data = _binance_futures_signed_request(
+        "GET", "/fapi/v1/commissionRate", {"symbol": symbol}
+    )
+    maker = float(data["makerCommissionRate"])
+    taker = float(data["takerCommissionRate"])
+    if not (math.isfinite(maker) and math.isfinite(taker)
+            and 0 <= maker <= 0.1 and 0 <= taker <= 0.1):
+        raise RuntimeError("币安返回的手续费率数值异常")
+    result = {
+        "symbol": symbol,
+        "maker_rate": maker,
+        "taker_rate": taker,
+        "maker_percent": round(maker * 100, 6),
+        "taker_percent": round(taker * 100, 6),
+        "source": "Binance USDT-M account commissionRate",
+        "actual": True,
+        "cached": False,
+        "retrieved_at_utc": _now_iso(),
+    }
+    _FEE_RATE_CACHE[symbol] = (now, result)
+    return result
+
+
+def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, Any]:
+    """估算市价吃单开仓+平仓手续费；不含资金费率、滑点和强平费用。"""
+    try:
+        rates = _binance_commission_rate(symbol)
+        taker_rate = rates["taker_rate"]
+        actual = True
+        source = rates["source"]
+    except Exception as exc:
+        # 明确降级：绝不把 VIP0 参考值冒充成账户真实费率。
+        taker_rate = BINANCE_VIP0_TAKER_RATE
+        actual = False
+        source = "VIP0 reference fallback; account rate unavailable"
+        error = str(exc)[:300]
+    else:
+        error = None
+    open_fee = notional_usdt * taker_rate
+    close_fee = notional_usdt * taker_rate
+    result = {
+        "symbol": symbol,
+        "notional_usdt": round(notional_usdt, 4),
+        "assumed_order_type": "MARKET (Taker)",
+        "taker_rate": taker_rate,
+        "taker_percent": round(taker_rate * 100, 6),
+        "open_fee_estimate_usdt": round(open_fee, 6),
+        "close_fee_estimate_usdt": round(close_fee, 6),
+        "round_trip_fee_estimate_usdt": round(open_fee + close_fee, 6),
+        "actual_account_rate": actual,
+        "fee_source": source,
+        "excludes": ["funding", "slippage", "liquidation fees"],
+    }
+    if error:
+        result["fallback_reason"] = error
+    return result
+
+
+def _check_fee_admin(x_admin_token: Optional[str]) -> Optional[JSONResponse]:
+    admin_token = os.environ.get("NEXUS_ADMIN_TOKEN", "")
+    if not admin_token:
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "请先在 Render 环境变量设置 NEXUS_ADMIN_TOKEN"
+        })
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
+        return JSONResponse(status_code=401, content={
+            "ok": False, "reason": "管理令牌不正确"
+        })
+    return None
+
+
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.6.0")
+app = FastAPI(title="NEXUS QUANT", version="1.6.1")
+
+
+@app.get("/fees")
+def get_binance_fees(
+    symbol: Optional[str] = None,
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Any:
+    """读取币安账户真实 Maker/Taker 费率。需要 X-Admin-Token。"""
+    auth_error = _check_fee_admin(x_admin_token)
+    if auth_error:
+        return auth_error
+    symbols = [symbol.upper().strip()] if symbol else ["BTCUSDT", "ETHUSDT"]
+    if any(item not in LIVE_ALLOWLIST for item in symbols):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT"
+        })
+    results = {}
+    for item in symbols:
+        try:
+            results[item] = _binance_commission_rate(item, use_cache=False)
+        except Exception as exc:
+            results[item] = {
+                "symbol": item, "actual": False,
+                "error": str(exc)[:300],
+                "note": "未能读取账户真实费率；不要把 VIP0 参考值当作实际费率",
+            }
+    return {"ok": all(v.get("actual") for v in results.values()), "fees": results}
+
+
+@app.get("/fees/trades")
+def get_binance_user_trades(
+    symbol: str,
+    limit: int = 100,
+    startTime: Optional[int] = None,
+    endTime: Optional[int] = None,
+    x_admin_token: Optional[str] = Header(default=None),
+) -> Any:
+    """读取币安真实成交及逐笔 commission；仅查询，不下单。"""
+    auth_error = _check_fee_admin(x_admin_token)
+    if auth_error:
+        return auth_error
+    symbol = str(symbol or "").upper().strip()
+    if symbol not in LIVE_ALLOWLIST:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT"
+        })
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    if not 1 <= limit <= 1000:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "limit 必须在 1 至 1000 之间"
+        })
+    params: dict[str, Any] = {"symbol": symbol, "limit": limit}
+    if startTime is not None:
+        params["startTime"] = int(startTime)
+    if endTime is not None:
+        params["endTime"] = int(endTime)
+    try:
+        trades = _binance_futures_signed_request(
+            "GET", "/fapi/v1/userTrades", params
+        )
+        if not isinstance(trades, list):
+            raise RuntimeError("币安返回的成交数据格式异常")
+        total_commission = sum(float(t.get("commission", 0) or 0)
+                               for t in trades if t.get("commissionAsset") == "USDT")
+        return {
+            "ok": True, "symbol": symbol, "count": len(trades),
+            "total_commission_usdt": round(total_commission, 8),
+            "trades": trades,
+            "note": "commission 为币安成交记录中的实际手续费；只查询，不下单",
+        }
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={
+            "ok": False, "symbol": symbol, "error": str(exc)[:300]
+        })
+
+
+
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1108,9 +1270,12 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     preview = _build_order_preview(order_payload)
     if not preview.get("ok"):
         return {"ok": False, "reason": preview.get("reason")}
-    fee_estimate = round(preview["notional_usdt"] * WEBHOOK_FEE_RATE, 4)
+    fee_estimate = _fee_estimate_for_notional(
+        symbol, float(preview["notional_usdt"])
+    )
     return {"ok": True, "preview": preview, "swing": swing,
-            "fee_estimate_usdt": fee_estimate,
+            "fee_estimate_usdt": fee_estimate["round_trip_fee_estimate_usdt"],
+            "fee_estimate": fee_estimate,
             "order_payload": order_payload}
 
 
@@ -1255,6 +1420,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
         "quantity": preview["quantity"],
         "leverage": preview["leverage"],
         "fee_estimate_usdt": check["fee_estimate_usdt"],
+        "fee_estimate": check.get("fee_estimate"),
         "btc_cooperates": trend.get("btc_cooperates"),
         "received_at_utc": _now_iso(),
     }
