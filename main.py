@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-render-signal-service — OKX 优先全 USDT 永续模拟交易（v1.8.1）
+render-signal-service — OKX 优先全 USDT 永续模拟交易（v1.8.2）
 
 只做信号统一和模拟记录。默认只做模拟，不下真单。
 
@@ -191,7 +191,7 @@ _WEBHOOK_SEEN_IDS: dict[str, float] = {}
 _WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 
 # v1.8.0 paper-trading database. Use a Render Persistent Disk path in production.
-PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/var/data/paper-trading.sqlite3")
+PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/tmp/paper-trading.sqlite3")
 PAPER_MAX_OPEN_POSITIONS = 1
 
 
@@ -367,14 +367,11 @@ def _live_trading_status() -> dict[str, Any]:
     本服务不实现提现；任何提现调用都不存在。
     """
     requested = _env_bool("LIVE_TRADING", False)
-    dry_run = True  # v1.8.1: force paper mode; live trading hard-locked in code.
-    has_key = bool(os.environ.get("BINANCE_API_KEY"))
-    has_secret = bool(os.environ.get("BINANCE_API_SECRET"))
+    dry_run = True  # v1.8.2: force paper mode; no exchange order adapter exists.
     base = {"live_trading_requested": requested, "dry_run": True,
-            "binance_keys_present": bool(has_key and has_secret),
             "live_trading_hard_locked": True}
     return {**base, "live_trading": False, "paper_only": True,
-            "reason": "v1.8.1 实盘交易代码级硬锁：仅允许模拟交易"}
+            "reason": "v1.8.2 已移除交易所实盘接口：仅允许模拟交易"}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
@@ -435,7 +432,7 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     tp1_contracts = math.floor((contracts/2)/lot)*lot
     if tp1_contracts < minsz:
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "合约张数太少，无法按最小步长拆分 TP1 半仓"}
-    return {"ok":True,"paper_only":True,"symbol":symbol,"side":side,"binance_side":binance_side,
+    return {"ok":True,"paper_only":True,"symbol":symbol,"side":side,"exchange_side":binance_side,
             "exchange":"OKX","instId":rules["instId"],"entry":entry,"stop":stop,"tp1":tp1,"tp2":tp2,
             "equity_usdt":equity,"ai_capital_usdt":_AI_CAPITAL_USDT,"capital_capped":bool(eq_req and eq_req>_AI_CAPITAL_USDT),
             "risk_usdt":round(risk,6),"stop_distance_pct":round(stop_frac*100,4),"reward_risk":round(rr,2),
@@ -446,41 +443,11 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
             "order_type":"PAPER_MARKET","stop_type":"PAPER_STOP","tp_type":"PAPER_TAKE_PROFIT"}
 
 
-def _binance_futures_signed_request(method: str, path: str,
-                                    params: dict[str, Any]) -> dict[str, Any]:
-    """向币安 USDT 合约（fapi）发 HMAC-SHA256 签名请求。
-
-    供币安 USDT 合约签名接口使用。Key/Secret 只从环境变量读取，绝不写进
-    代码、日志或返回值。手续费读取只需要 API Key 的读取权限；本服务不实现提现。
-    """
-    api_key = os.environ.get("BINANCE_API_KEY", "")
-    api_secret = os.environ.get("BINANCE_API_SECRET", "")
-    if not api_key or not api_secret:
-        raise RuntimeError("BINANCE_API_KEY/BINANCE_API_SECRET 未设置")
-    body = dict(params)
-    body["timestamp"] = int(time.time() * 1000)
-    body["recvWindow"] = 5000
-    query = urllib.parse.urlencode(body)
-    signature = hmac.new(api_secret.encode(), query.encode(),
-                         hashlib.sha256).hexdigest()
-    url = f"{BINANCE_FAPI_BASE}{path}?{query}&signature={signature}"
-    resp = requests.request(
-        method, url,
-        headers={"X-MBX-APIKEY": api_key, "Accept": "application/json"},
-        timeout=20,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if isinstance(data, dict) and data.get("code"):
-        raise RuntimeError(f"币安返回错误 {data.get('code')}: {data.get('msg')}")
-    return data
-
-
 def execute_live_order(order: dict[str, Any]) -> dict[str, Any]:
     """Permanent safety stop for this paper-only release."""
-    return {"executed": False, "sent_to_binance": False, "paper_only": True,
+    return {"executed": False, "sent_to_exchange": False, "paper_only": True,
             "live_trading": False,
-            "reason": "v1.8.1 实盘下单函数已硬锁；本版本只允许模拟交易。"}
+            "reason": "v1.8.2 不包含实盘下单接口；本版本只允许模拟交易。"}
 
 
 def _f(v: Any, default: Optional[float] = None) -> Optional[float]:
@@ -631,10 +598,10 @@ _LAST_TREND_CLOSES: dict[str, dict[str, list[float]]] = {}
 
 
 def fetch_trend(symbols: Optional[list[str]] = None) -> dict[str, Any]:
-    """OKX USDT 永续优先，Binance USDⓈ-M 永续备用；只读取已收盘 K 线。"""
+    """仅使用 OKX USDT 永续行情；只读取已收盘 K 线。"""
     requested = [market_router.normalize_symbol(x) for x in (symbols or ["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","DOGEUSDT"])]
     if "BTCUSDT" not in requested: requested.append("BTCUSDT")
-    out: dict[str, Any] = {"source":"OKX-first-futures-klines","ok":False,"btc_cooperates":None,"markets":{},"error":None,"endpoint_used":{}}
+    out: dict[str, Any] = {"source":"OKX-only-futures-klines","ok":False,"btc_cooperates":None,"markets":{},"error":None,"endpoint_used":{}}
     global _LAST_TREND_CLOSES
     _LAST_TREND_CLOSES = globals().get("_LAST_TREND_CLOSES", {})
     try:
@@ -658,7 +625,7 @@ def fetch_trend(symbols: Optional[list[str]] = None) -> dict[str, Any]:
         if btc.get("h1",{}).get("up") is not None and btc.get("h4",{}).get("up") is not None:
             out["btc_cooperates"]=bool(btc["h1"]["last"]>btc["h1"]["prev20"] and btc["h4"]["last"]>=btc["h4"]["prev20"])
         out["ok"]=True
-    except Exception as e: out["error"]=f"OKX/Binance futures K线获取失败：{e}"
+    except Exception as e: out["error"]=f"OKX futures K线获取失败：{e}"
     return out
 
 
@@ -768,276 +735,36 @@ def unify(trend: dict, tg: dict) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- 币安真实手续费读取（只读）
-def _binance_commission_rate(symbol: str, use_cache: bool = True) -> dict[str, Any]:
-    """读取账户在指定 USDT-M 合约上的真实 Maker/Taker 费率，缓存 5 分钟。"""
-    symbol = str(symbol or "").upper().strip()
-    if symbol not in LIVE_ALLOWLIST:
-        raise ValueError("手续费读取目前只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT")
-    now = time.time()
-    cached = _FEE_RATE_CACHE.get(symbol)
-    if use_cache and cached and now - cached[0] < _FEE_CACHE_TTL_SECONDS:
-        return {**cached[1], "cached": True}
-    data = _binance_futures_signed_request(
-        "GET", "/fapi/v1/commissionRate", {"symbol": symbol}
-    )
-    maker = float(data["makerCommissionRate"])
-    taker = float(data["takerCommissionRate"])
-    if not (math.isfinite(maker) and math.isfinite(taker)
-            and 0 <= maker <= 0.1 and 0 <= taker <= 0.1):
-        raise RuntimeError("币安返回的手续费率数值异常")
-    result = {
-        "symbol": symbol,
-        "maker_rate": maker,
-        "taker_rate": taker,
-        "maker_percent": round(maker * 100, 6),
-        "taker_percent": round(taker * 100, 6),
-        "source": "Binance USDT-M account commissionRate",
-        "actual": True,
-        "cached": False,
-        "retrieved_at_utc": _now_iso(),
-    }
-    _FEE_RATE_CACHE[symbol] = (now, result)
-    return result
-
-
+# ---------------------------------------------------------------- 模拟手续费估算（不读取任何交易所账户）
 def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, Any]:
-    """估算市价吃单开仓+平仓手续费；不含资金费率、滑点和强平费用。"""
-    try:
-        rates = _binance_commission_rate(symbol)
-        taker_rate = rates["taker_rate"]
-        actual = True
-        source = rates["source"]
-    except Exception as exc:
-        # 明确降级：绝不把 VIP0 参考值冒充成账户真实费率。
-        taker_rate = BINANCE_VIP0_TAKER_RATE
-        actual = False
-        source = "VIP0 reference fallback; account rate unavailable"
-        error = str(exc)[:300]
-    else:
-        error = None
-    open_fee = notional_usdt * taker_rate
-    close_fee = notional_usdt * taker_rate
-    result = {
-        "symbol": symbol,
-        "notional_usdt": round(notional_usdt, 4),
-        "assumed_order_type": "MARKET (Taker)",
-        "taker_rate": taker_rate,
-        "taker_percent": round(taker_rate * 100, 6),
-        "open_fee_estimate_usdt": round(open_fee, 6),
-        "close_fee_estimate_usdt": round(close_fee, 6),
-        "round_trip_fee_estimate_usdt": round(open_fee + close_fee, 6),
-        "actual_account_rate": actual,
-        "fee_source": source,
+    """Paper-only fee estimate: assumed 0.05% taker per side; not an account quote."""
+    taker_rate = 0.0005
+    one_side = float(notional_usdt) * taker_rate
+    return {
+        "symbol": symbol, "notional_usdt": round(notional_usdt, 4),
+        "assumed_order_type": "MARKET (estimated Taker)",
+        "taker_rate": taker_rate, "taker_percent": 0.05,
+        "open_fee_estimate_usdt": round(one_side, 6),
+        "close_fee_estimate_usdt": round(one_side, 6),
+        "round_trip_fee_estimate_usdt": round(one_side * 2, 6),
+        "actual_account_rate": False, "fee_source": "paper estimate only",
         "excludes": ["funding", "slippage", "liquidation fees"],
     }
-    if error:
-        result["fallback_reason"] = error
-    return result
-
-
-def _check_fee_admin(x_admin_token: Optional[str]) -> Optional[JSONResponse]:
-    admin_token = os.environ.get("NEXUS_ADMIN_TOKEN", "")
-    if not admin_token:
-        return JSONResponse(status_code=503, content={
-            "ok": False, "reason": "请先在 Render 环境变量设置 NEXUS_ADMIN_TOKEN"
-        })
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
-        return JSONResponse(status_code=401, content={
-            "ok": False, "reason": "管理令牌不正确"
-        })
-    return None
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.8.1")
-
-
-@app.get("/fees")
-def get_binance_fees(
-    symbol: Optional[str] = None,
-    x_admin_token: Optional[str] = Header(default=None),
-) -> Any:
-    """读取币安账户真实 Maker/Taker 费率。需要 X-Admin-Token。"""
-    auth_error = _check_fee_admin(x_admin_token)
-    if auth_error:
-        return auth_error
-    symbols = [symbol.upper().strip()] if symbol else ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"]
-    if any(item not in LIVE_ALLOWLIST for item in symbols):
-        return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT"
-        })
-    results = {}
-    for item in symbols:
-        try:
-            results[item] = _binance_commission_rate(item, use_cache=False)
-        except Exception as exc:
-            results[item] = {
-                "symbol": item, "actual": False,
-                "error": str(exc)[:300],
-                "note": "未能读取账户真实费率；不要把 VIP0 参考值当作实际费率",
-            }
-    return {"ok": all(v.get("actual") for v in results.values()), "fees": results}
-
-
-@app.get("/fees/trades")
-def get_binance_user_trades(
-    symbol: str,
-    limit: int = 100,
-    startTime: Optional[int] = None,
-    endTime: Optional[int] = None,
-    x_admin_token: Optional[str] = Header(default=None),
-) -> Any:
-    """读取币安真实成交及逐笔 commission；仅查询，不下单。"""
-    auth_error = _check_fee_admin(x_admin_token)
-    if auth_error:
-        return auth_error
-    symbol = str(symbol or "").upper().strip()
-    if symbol not in LIVE_ALLOWLIST:
-        return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "symbol 只支持 BTCUSDT / ETHUSDT / SOLUSDT / XRPUSDT / DOGEUSDT"
-        })
-    try:
-        limit = int(limit)
-    except (TypeError, ValueError):
-        limit = 100
-    if not 1 <= limit <= 1000:
-        return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "limit 必须在 1 至 1000 之间"
-        })
-    params: dict[str, Any] = {"symbol": symbol, "limit": limit}
-    if startTime is not None:
-        params["startTime"] = int(startTime)
-    if endTime is not None:
-        params["endTime"] = int(endTime)
-    try:
-        trades = _binance_futures_signed_request(
-            "GET", "/fapi/v1/userTrades", params
-        )
-        if not isinstance(trades, list):
-            raise RuntimeError("币安返回的成交数据格式异常")
-        total_commission = sum(float(t.get("commission", 0) or 0)
-                               for t in trades if t.get("commissionAsset") == "USDT")
-        return {
-            "ok": True, "symbol": symbol, "count": len(trades),
-            "total_commission_usdt": round(total_commission, 8),
-            "trades": trades,
-            "note": "commission 为币安成交记录中的实际手续费；只查询，不下单",
-        }
-    except Exception as exc:
-        return JSONResponse(status_code=502, content={
-            "ok": False, "symbol": symbol, "error": str(exc)[:300]
-        })
-
-
-
-
-
-@app.get("/", response_class=HTMLResponse)
-def dashboard() -> HTMLResponse:
-    """NEXUS QUANT dashboard; data is loaded from the real API endpoints."""
-    page = Path(__file__).with_name("dashboard.html")
-    if not page.exists():
-        return HTMLResponse("NEXUS dashboard file missing", status_code=500)
-    return HTMLResponse(page.read_text(encoding="utf-8"))
-
-
-@app.get("/settings")
-def get_settings() -> dict[str, Any]:
-    live = _live_trading_status()
-    return {
-        "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
-        "risk_per_trade": RISK_PER_TRADE,
-        "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
-        "max_leverage": MAX_LEVERAGE,
-        "max_open_positions": 1,
-        "mode": "LIVE" if live["live_trading"] else "PAPER",
-        "live_trading": live["live_trading"],
-        "live_trading_reason": live["reason"],
-        "settings_persistence_note": "Render 重启后保留设置需要将 NEXUS_SETTINGS_PATH 指向持久磁盘；否则可通过 AI_CAPITAL_USDT 环境变量设定部署默认值。",
-    }
-
-
-@app.post("/settings")
-def update_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    """Change AI capital allocation. Protected by NEXUS_ADMIN_TOKEN."""
-    admin_token = os.environ.get("NEXUS_ADMIN_TOKEN", "")
-    if not admin_token:
-        return JSONResponse(status_code=503, content={
-            "ok": False,
-            "reason": "设置接口尚未启用。请先在 Render 环境变量设置 NEXUS_ADMIN_TOKEN。"
-        })
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
-        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
-    try:
-        value = float((payload or {}).get("ai_capital_usdt"))
-    except (TypeError, ValueError):
-        value = 0
-    if not math.isfinite(value) or not 0.01 <= value <= 100000:
-        return JSONResponse(status_code=400, content={
-            "ok": False, "reason": "AI 可用资金必须在 0.01 至 100000 USDT 之间"
-        })
-    global _AI_CAPITAL_USDT
-    _AI_CAPITAL_USDT = round(value, 4)
-    try:
-        AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = AI_SETTINGS_PATH.with_suffix(AI_SETTINGS_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps({"ai_capital_usdt": _AI_CAPITAL_USDT,
-                                   "updated_at": _now_iso()}, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
-        tmp.replace(AI_SETTINGS_PATH)
-        persisted = True
-        persistence_error = None
-    except OSError as exc:
-        persisted = False
-        persistence_error = str(exc)
-    return {
-        "ok": True,
-        "ai_capital_usdt": _AI_CAPITAL_USDT,
-        "risk_per_trade": RISK_PER_TRADE,
-        "risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
-        "persisted": persisted,
-        "persistence_error": persistence_error,
-        "note": "该额度是 AI 授权上限，不代表币安账户真实余额。实盘前必须再校验交易所可用余额。"
-    }
-
-
-@app.get("/health")
-def health() -> dict[str, Any]:
-    live = _live_trading_status()
-    return {
-        "status": "ok",
-        "service": "render-signal-service",
-        "version": "1.8.1",
-        "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
-        "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
-        "paper_only": live["paper_only"],
-        "live_trading": live["live_trading"],
-        "live_trading_hard_locked": live.get("live_trading_hard_locked", True),
-        "live_trading_requested": live["live_trading_requested"],
-        "dry_run": live["dry_run"],
-        "binance_keys_present": live["binance_keys_present"],
-        "live_trading_reason": live["reason"],
-        "no_real_trading": not live["live_trading"],
-        "no_binance_keys": not bool(os.environ.get("BINANCE_API_KEY")),
-        "time_utc": _now_iso(),
-    }
+app = FastAPI(title="NEXUS QUANT", version="1.8.2")
 
 
 @app.get("/market/universe")
 def market_universe() -> dict[str, Any]:
-    """动态返回 OKX 在线 USDT 线性 SWAP 合约；Binance 标记是否可备用。"""
+    """动态返回 OKX 在线 USDT 线性 SWAP 合约；仅 OKX 行情。"""
     try:
         okx_items = market_router.get_okx_universe()
-        try: binance_items = market_router.get_binance_universe(); binance_ok = True
-        except Exception as exc: binance_items = {}; binance_ok = False; binance_error = str(exc)
         symbols = sorted(okx_items)
-        return {"ok": True, "primary": "OKX", "fallback": "Binance USDⓈ-M Futures",
-                "market_type": "USDT linear perpetual SWAP", "count": len(symbols),
-                "binance_metadata_available": binance_ok,
-                "binance_fallback_count": sum(1 for x in symbols if x in binance_items),
-                "symbols": symbols, "binance_error": None if binance_ok else binance_error,
-                "cached_seconds": 600}
+        return {"ok": True, "exchange": "OKX", "market_type": "USDT linear perpetual SWAP",
+                "count": len(symbols), "symbols": symbols, "fallback": None,
+                "cached_seconds": 600, "mode": "OKX_ONLY"}
     except Exception as exc:
         return {"ok": False, "primary": "OKX", "count": 0, "symbols": [], "error": str(exc)}
 
@@ -1085,7 +812,7 @@ def signals() -> dict[str, Any]:
         "blocked": result["blocked"],
         "sources_ok": {
             "telegram": tg.get("ok"),
-            "trend_binance_klines": trend.get("ok"),
+            "trend_okx_klines": trend.get("ok"),
         },
         "skipped": skipped,
         "errors": errors,
@@ -1275,7 +1002,7 @@ def trade_dry_run(payload: dict = Body(...)) -> dict[str, Any]:
     杠杆、RR，或拒绝原因。非白名单币直接返回 paper_only。
     """
     preview = _build_order_preview(payload or {})
-    return {"dry_run": True, "executed": False, "sent_to_binance": False,
+    return {"dry_run": True, "executed": False, "sent_to_exchange": False,
             "live_trading": _live_trading_status()["live_trading"],
             "preview": preview if preview.get("ok") else None,
             "reason": preview.get("reason") if not preview.get("ok")
@@ -1303,25 +1030,25 @@ def trade_live(payload: dict = Body(...),
     if not confirm_token or not x_trade_confirmation_token or not hmac.compare_digest(
             x_trade_confirmation_token, confirm_token):
         return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False,
+                "sent_to_exchange": False,
                 "reason": "实盘确认凭证未配置或不正确；真实下单接口保持锁定。"}
     side = str(payload.get("side") or "LONG").strip().upper()
     if payload.get("manual_confirmation") is not True:
         return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False,
+                "sent_to_exchange": False,
                 "reason": "缺少人工确认：实盘订单必须由用户明确提交 manual_confirmation=true，自动信号不能直接触发实盘。"}
     if payload.get("eligible_to_open") is not True:
         return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False,
+                "sent_to_exchange": False,
                 "reason": "缺少信号确认：需传 eligible_to_open=true（统一信号里"
                           "该币可开单），否则不开实盘单"}
     if side in ("LONG", "BUY") and payload.get("btc_cooperates") is not True:
         return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False,
+                "sent_to_exchange": False,
                 "reason": "做多需 BTC 配合（btc_cooperates=true），否则不开实盘单"}
     if side in ("SHORT", "SELL") and payload.get("short_trend_aligned") is not True:
         return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False,
+                "sent_to_exchange": False,
                 "reason": "做空需趋势同向确认（short_trend_aligned=true），"
                           "否则不开实盘单"}
     return execute_live_order(payload)
@@ -1429,7 +1156,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                                     "paper_reason": paper_result.get("reason")})
         del _WEBHOOK_CANDIDATES[:-20]
         return {"accepted": True, "duplicate": False, "status_code": 200,
-                "mode": "paper", "sent_to_binance": False,
+                "mode": "paper", "sent_to_exchange": False,
                 "executed": bool(paper_result.get("opened")),
                 "paper_trade_opened": bool(paper_result.get("opened")),
                 "paper_result": paper_result,
@@ -1450,7 +1177,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                                 "executed": False})
     del _WEBHOOK_CANDIDATES[:-20]
     return {"accepted": True, "duplicate": False, "status_code": 200,
-            "mode": "awaiting_manual_confirmation", "sent_to_binance": False,
+            "mode": "awaiting_manual_confirmation", "sent_to_exchange": False,
             "executed": False,
             "reason": "信号已通过风控并生成预览，但 webhook 不会自动实盘下单；必须由用户单独人工确认。",
             "order_preview": order_payload, **record}

@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.8.1**。OKX 在线 USDT 线性永续合约为动态币池与主要 K 线源，Binance USDⓈ-M Futures 仅在对应合约存在时作为 K 线备用；保留 Telegram 频道信号过滤。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.8.2**。只使用 OKX 在线 USDT 线性永续合约作为动态币池和 K 线来源；不请求 Binance 行情、不提供 Binance 账户/手续费入口。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -236,9 +236,9 @@ Muse/Trend Workbench 必须实际启动并产生本地行情/信号；watchdog �
 
 - Build Command：`pip install -r requirements.txt`
 - Start Command：`uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1`
-- 添加 Persistent Disk，挂载路径 `/var/data`
+- 免费实例无需 Persistent Disk；默认 SQLite 路径为 `/tmp/paper-trading.sqlite3`（临时存储，重启/重新部署后可能丢失）
 - 环境变量：
-  - `PAPER_DB_PATH=/var/data/paper-trading.sqlite3`
+  - `PAPER_DB_PATH=/tmp/paper-trading.sqlite3`
   - `SIGNAL_WEBHOOK_SECRET`：沿用现有值，不要更换，除非同时更新 Muse 安全连接器
   - `PAPER_ENGINE_TOKEN`：新建至少 32 位随机值，仅配置在 Render Web Service 和 Worker，不要放在 Muse Sender 或聊天中
   - `AI_CAPITAL_USDT=15`（按当前模拟资金设置，可按用户确认调整）
@@ -246,13 +246,13 @@ Muse/Trend Workbench 必须实际启动并产生本地行情/信号；watchdog �
 
 ### Render Background Worker
 
-创建独立 Background Worker，使用同一个 GitHub 仓库：
+若你的 Render 套餐不支持 Background Worker，不能依赖该 Worker 持续管理持仓；免费实例可先手动调用 `/paper/engine/run` 做功能检查。需要自动定时管理仓位时，再配置可用的定时任务/Worker。
 
 - Build Command：`pip install -r requirements.txt`
 - Start Command：`python worker.py`
 - 环境变量：`APP_URL=https://你的WebService域名.onrender.com`、`PAPER_ENGINE_TOKEN=与WebService相同的随机值`、`ENGINE_INTERVAL_SECONDS=60`
 
-Worker 只调用受令牌保护的 `/paper/engine/run`，不会调用币安下单接口。不要把 `PAPER_ENGINE_TOKEN` 发给任何人。
+Worker（如套餐支持）只调用受令牌保护的 `/paper/engine/run`。
 
 ### 安全与已知限制
 
@@ -263,14 +263,14 @@ Worker 只调用受令牌保护的 `/paper/engine/run`，不会调用币安下�
 - 请先在独立测试服务部署并确认 `/health` 版本 1.8.1、`/paper` 返回 SQLite 状态、Webhook 回执出现 `paper_trade_opened` 字段，再替换现有服务。
 
 
-## v1.8.1 OKX-first full USDT perpetual paper mode
+## v1.8.2 OKX-first full USDT perpetual paper mode
 
 - Tradable universe is discovered dynamically from OKX public SWAP instruments: live, USDT-settled linear perpetuals only.
-- OKX closed candles are primary. Binance USDⓈ-M Futures candles are fallback only when the exact USDT perpetual exists on Binance. Spot candles are never used as futures fallback.
+- OKX closed candles are the only market-data source. If OKX is unavailable, new entries are blocked; no Binance fallback is queried.
 - Webhook accepts normalized `BASEUSDT` or `BASE-USDT-SWAP` symbols only when present in the OKX universe.
 - Contract sizing uses OKX `ctVal`, `ctValCcy`, `lotSz`, and `minSz`; paper PnL quantity is converted to base-asset units.
-- `/market/universe` lists the dynamic market pool and Binance fallback coverage.
-- Paper worker fetches marks only for currently open positions. If both exchanges fail, it does not invent a price.
+- `/market/universe` lists the dynamic OKX-only market pool.
+- Paper worker fetches marks only for currently open positions. If OKX fails, it does not invent a price.
 - `/trade/live` is hard-rejected in code. No live order path is enabled in this release.
 - This release still allows one open paper position globally, preserving the existing risk guard.
 
