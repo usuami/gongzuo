@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-render-signal-service — 两路信号统一服务（512 MB Render 版，纯 Python）
+render-signal-service — 两路信号统一服务（v1.8.0，纸面自动交易）
 
 只做信号统一和模拟记录。默认只做模拟，不下真单。
 
@@ -69,6 +69,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import time
 import urllib.parse
 import uuid
@@ -188,6 +189,157 @@ _WEBHOOK_SEEN_IDS: dict[str, float] = {}
 # 不是持久账本，服务重启即清空；真正的模拟仓以 5U 模拟盘账本为准。
 _WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 
+# v1.8.0 paper-trading database. Use a Render Persistent Disk path in production.
+PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/var/data/paper-trading.sqlite3")
+PAPER_MAX_OPEN_POSITIONS = 1
+
+
+def _paper_connect() -> sqlite3.Connection:
+    path = Path(PAPER_DB_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=20000")
+    return conn
+
+
+def _paper_init() -> None:
+    with _paper_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_signals (
+            signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+            payload_json TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+            created_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT UNIQUE NOT NULL,
+            symbol TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL,
+            stop REAL NOT NULL, tp1 REAL NOT NULL, tp2 REAL NOT NULL,
+            quantity REAL NOT NULL, remaining_qty REAL NOT NULL,
+            tp1_done INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+            realized_pnl REAL NOT NULL DEFAULT 0, fees_paid REAL NOT NULL DEFAULT 0,
+            opened_at TEXT NOT NULL, closed_at TEXT, last_price REAL,
+            preview_json TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
+            detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        conn.commit()
+
+
+def _paper_event(conn: sqlite3.Connection, signal_id: str | None,
+                 event: str, detail: dict[str, Any]) -> None:
+    conn.execute("INSERT INTO paper_events(signal_id,event,detail_json,created_at) VALUES(?,?,?,?)",
+                 (signal_id, event, json.dumps(detail, ensure_ascii=False), _now_iso()))
+
+
+def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
+    """Persist a simulated position only; this function has no exchange calls."""
+    _paper_init()
+    with _paper_connect() as conn:
+        if conn.execute("SELECT 1 FROM paper_signals WHERE signal_id=?", (record["signal_id"],)).fetchone():
+            return {"opened": False, "reason": "signal_id 已存在，持久化去重"}
+        existing = conn.execute("SELECT symbol FROM paper_positions WHERE status='OPEN' LIMIT 1").fetchone()
+        if existing:
+            conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
+                record["signal_id"], record["symbol"], record["direction"],
+                json.dumps(record, ensure_ascii=False), "rejected", "已有模拟仓："+existing["symbol"], _now_iso()))
+            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": "已有模拟仓", "open_symbol": existing["symbol"]})
+            conn.commit()
+            return {"opened": False, "reason": "已有一个模拟仓，最多同时持有一个"}
+        conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
+            record["signal_id"], record["symbol"], record["direction"],
+            json.dumps(record, ensure_ascii=False), "opened", None, _now_iso()))
+        conn.execute("""INSERT INTO paper_positions(
+            signal_id,symbol,side,entry,stop,tp1,tp2,quantity,remaining_qty,
+            tp1_done,status,opened_at,last_price,preview_json)
+            VALUES(?,?,?,?,?,?,?,?,?,0,'OPEN',?,?,?)""", (
+            record["signal_id"], record["symbol"], record["direction"],
+            float(preview["entry"]), float(preview["stop"]), float(preview["tp1"]),
+            float(preview["tp2"]), float(preview["quantity"]), float(preview["quantity"]),
+            _now_iso(), float(preview["entry"]), json.dumps(preview, ensure_ascii=False)))
+        _paper_event(conn, record["signal_id"], "OPENED", {"symbol": record["symbol"], "side": record["direction"], "entry": preview["entry"], "quantity": preview["quantity"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"]})
+        conn.commit()
+        return {"opened": True, "position_id": conn.execute("SELECT last_insert_rowid()").fetchone()[0],
+                "quantity": preview["quantity"], "entry": preview["entry"]}
+
+
+def _paper_close_piece(conn: sqlite3.Connection, pos: sqlite3.Row,
+                       qty: float, exit_price: float, event: str) -> float:
+    sign = 1.0 if pos["side"] == "LONG" else -1.0
+    pnl = (exit_price - float(pos["entry"])) * qty * sign
+    # Estimate taker fee on entry+exit notional at 0.05% each side.
+    fee = (float(pos["entry"]) + exit_price) * qty * 0.0005
+    conn.execute("UPDATE paper_positions SET realized_pnl=realized_pnl+?, fees_paid=fees_paid+?, remaining_qty=MAX(0,remaining_qty-?), last_price=? WHERE id=?",
+                 (pnl, fee, qty, exit_price, pos["id"]))
+    _paper_event(conn, pos["signal_id"], event, {"quantity": qty, "exit_price": exit_price, "gross_pnl": round(pnl, 8), "fee": round(fee, 8)})
+    return pnl-fee
+
+
+def _paper_engine_cycle() -> dict[str, Any]:
+    """Close-based simulated position manager. It never calls Binance order APIs."""
+    _paper_init()
+    trend = fetch_trend()
+    prices = {}
+    for key, symbol in (("btc", "BTCUSDT"), ("eth", "ETHUSDT"), ("sol", "SOLUSDT"), ("xrp", "XRPUSDT"), ("doge", "DOGEUSDT")):
+        prices[symbol] = ((trend.get(key) or {}).get("h1") or {}).get("last")
+    actions=[]
+    with _paper_connect() as conn:
+        rows=conn.execute("SELECT * FROM paper_positions WHERE status='OPEN'").fetchall()
+        for pos in rows:
+            price=prices.get(pos["symbol"])
+            if not price or not math.isfinite(float(price)) or float(price)<=0:
+                actions.append({"signal_id":pos["signal_id"],"action":"skipped_no_price"}); continue
+            price=float(price); side=pos["side"]
+            stop_hit = price <= pos["stop"] if side=="LONG" else price >= pos["stop"]
+            tp1_hit = price >= pos["tp1"] if side=="LONG" else price <= pos["tp1"]
+            tp2_hit = price >= pos["tp2"] if side=="LONG" else price <= pos["tp2"]
+            if stop_hit:
+                qty=float(pos["remaining_qty"])
+                _paper_close_piece(conn,pos,qty,float(pos["stop"]),"STOP_LOSS")
+                conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
+                actions.append({"signal_id":pos["signal_id"],"action":"STOP_LOSS","exit":pos["stop"]})
+                continue
+            if tp1_hit and not pos["tp1_done"]:
+                qty=min(float(pos["remaining_qty"]),float(pos["quantity"])/2.0)
+                _paper_close_piece(conn,pos,qty,float(pos["tp1"]),"TP1_HALF_CLOSE")
+                conn.execute("UPDATE paper_positions SET tp1_done=1 WHERE id=?",(pos["id"],))
+                actions.append({"signal_id":pos["signal_id"],"action":"TP1_HALF_CLOSE","exit":pos["tp1"]})
+            # Re-read after TP1 to obtain remaining quantity.
+            current=conn.execute("SELECT * FROM paper_positions WHERE id=?",(pos["id"],)).fetchone()
+            if tp2_hit and current and current["status"]=="OPEN" and current["remaining_qty"]>0:
+                qty=float(current["remaining_qty"])
+                _paper_close_piece(conn,current,qty,float(pos["tp2"]),"TP2_FINAL_CLOSE")
+                conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
+                actions.append({"signal_id":pos["signal_id"],"action":"TP2_FINAL_CLOSE","exit":pos["tp2"]})
+            else:
+                conn.execute("UPDATE paper_positions SET last_price=? WHERE id=?",(price,pos["id"]))
+        conn.commit()
+    return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":trend.get("ok"),"source_error":trend.get("error"),"checked_at":_now_iso()}
+
+
+def _paper_snapshot() -> dict[str, Any]:
+    _paper_init()
+    with _paper_connect() as conn:
+        open_rows=conn.execute("SELECT * FROM paper_positions WHERE status='OPEN' ORDER BY id DESC").fetchall()
+        closed=conn.execute("SELECT * FROM paper_positions WHERE status='CLOSED' ORDER BY id DESC LIMIT 50").fetchall()
+        all_positions=conn.execute("SELECT realized_pnl,fees_paid FROM paper_positions").fetchall()
+        signal_rows=conn.execute("SELECT * FROM paper_signals ORDER BY created_at DESC LIMIT 50").fetchall()
+        events=conn.execute("SELECT * FROM paper_events ORDER BY id DESC LIMIT 100").fetchall()
+    def rowdict(r):
+        d=dict(r); d["preview"]=json.loads(d.pop("preview_json")) if "preview_json" in d else None; return d
+    realized=sum(float(r["realized_pnl"])-float(r["fees_paid"]) for r in all_positions)
+    unrealized=0.0
+    for r in open_rows:
+        mark=float(r["last_price"] or r["entry"])
+        sign=1.0 if r["side"]=="LONG" else -1.0
+        unrealized += (mark-float(r["entry"])) * float(r["remaining_qty"]) * sign
+    return {"exists":True,"mode":"paper","db_path":PAPER_DB_PATH,"has_position":bool(open_rows),
+            "open_positions":[rowdict(r) for r in open_rows],"closed_positions":[rowdict(r) for r in closed],
+            "signals":[{**dict(r),"payload":json.loads(r["payload_json"])} for r in signal_rows],
+            "events":[{**dict(r),"detail":json.loads(r["detail_json"])} for r in events],
+            "realized_pnl_usdt":round(realized,8),"unrealized_pnl_usdt":round(unrealized,8),
+            "equity_usdt":round(_AI_CAPITAL_USDT+realized+unrealized,8),
+            "ai_capital_usdt":_AI_CAPITAL_USDT}
+
 
 def _env_bool(name: str, default: bool) -> bool:
     v = os.environ.get(name)
@@ -209,11 +361,14 @@ def _live_trading_status() -> dict[str, Any]:
     本服务不实现提现；任何提现调用都不存在。
     """
     requested = _env_bool("LIVE_TRADING", False)
-    dry_run = _dry_run_enabled()
+    dry_run = True  # v1.8.0: force paper mode; live trading hard-locked in code.
     has_key = bool(os.environ.get("BINANCE_API_KEY"))
     has_secret = bool(os.environ.get("BINANCE_API_SECRET"))
-    base = {"live_trading_requested": requested, "dry_run": dry_run,
-            "binance_keys_present": bool(has_key and has_secret)}
+    base = {"live_trading_requested": requested, "dry_run": True,
+            "binance_keys_present": bool(has_key and has_secret),
+            "live_trading_hard_locked": True}
+    return {**base, "live_trading": False, "paper_only": True,
+            "reason": "v1.8.0 实盘交易代码级硬锁：仅允许模拟交易"}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
@@ -919,7 +1074,7 @@ def _check_fee_admin(x_admin_token: Optional[str]) -> Optional[JSONResponse]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.7.0")
+app = FastAPI(title="NEXUS QUANT", version="1.8.0")
 
 
 @app.get("/fees")
@@ -1077,11 +1232,12 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.7.0",
+        "version": "1.8.0",
         "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
         "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "paper_only": live["paper_only"],
         "live_trading": live["live_trading"],
+        "live_trading_hard_locked": live.get("live_trading_hard_locked", True),
         "live_trading_requested": live["live_trading_requested"],
         "dry_run": live["dry_run"],
         "binance_keys_present": live["binance_keys_present"],
@@ -1155,31 +1311,26 @@ def signals() -> dict[str, Any]:
 
 @app.get("/paper")
 def paper() -> dict[str, Any]:
-    """读当前模拟盘账本状态（只读）。账本不存在则返回空仓/无记录。"""
-    path = Path(LEDGER_PATH)
-    if not path.exists():
-        return {"exists": False, "has_position": False, "equity_usdt": None,
-                "cash_usdt": None, "realized_pnl_usdt": None,
-                "note": "账本不存在，视为空仓、无记录"}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    head = "\n".join(text.splitlines()[:6])
+    """v1.8.0 persistent SQLite paper ledger."""
+    try:
+        return _paper_snapshot()
+    except Exception as exc:
+        return {"exists": False, "has_position": False, "mode": "paper",
+                "error": str(exc), "note": "模拟账本读取失败，请检查 Persistent Disk"}
 
-    def grab(pattern: str) -> Optional[str]:
-        m = re.search(pattern, text)
-        return m.group(1).strip() if m else None
 
-    status = grab(r"当前状态：(.+)")
-    equity = grab(r"当前本金：([0-9.]+)\s*USDT")
-    realized = grab(r"累计盈亏：(-?[0-9.]+)\s*USDT")
-    return {
-        "exists": True,
-        "ledger": str(path),
-        "status_line": status,
-        "has_position": bool(status and "持仓" in status and "无" not in status),
-        "equity_usdt": float(equity) if equity else None,
-        "realized_pnl_usdt": float(realized) if realized else None,
-        "head": head,
-    }
+@app.post("/paper/engine/run")
+def paper_engine_run(x_paper_engine_token: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    """Worker-only endpoint; authenticated with PAPER_ENGINE_TOKEN."""
+    token=os.environ.get("PAPER_ENGINE_TOKEN", "")
+    if not token:
+        return JSONResponse(status_code=503, content={"ok":False,"reason":"PAPER_ENGINE_TOKEN 未配置"})
+    if not x_paper_engine_token or not hmac.compare_digest(x_paper_engine_token,token):
+        return JSONResponse(status_code=401, content={"ok":False,"reason":"Worker token 不正确"})
+    try:
+        return _paper_engine_cycle()
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"ok":False,"reason":f"模拟引擎周期失败：{type(exc).__name__}: {exc}"})
 
 
 # ---------------------------------------------------------------- Webhook：本地 Trend Workbench 直推（v1.5.0）
@@ -1413,6 +1564,14 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
         return JSONResponse(status_code=400,
                             content={"accepted": False, "status_code": 400,
                                      "reason": "缺少 id：每条信号须带唯一 id，用于 1 小时内去重"})
+    _paper_init()
+    with _paper_connect() as conn:
+        persisted_seen = conn.execute("SELECT status,reason FROM paper_signals WHERE signal_id=?", (signal_id,)).fetchone()
+    if persisted_seen:
+        return {"accepted": True, "duplicate": True, "status_code": 200,
+                "symbol": symbol, "signal_id": signal_id,
+                "paper_status": persisted_seen["status"],
+                "reason": "数据库已存在该 signal_id，不重复开仓"}
     now = time.time()
     seen_at = _WEBHOOK_SEEN_IDS.get(signal_id)
     if seen_at is not None and now - seen_at < WEBHOOK_DEDUP_SECONDS:
@@ -1462,11 +1621,18 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     }
     live = _live_trading_status()
     if not live["live_trading"]:
-        _WEBHOOK_CANDIDATES.append({**record, "mode": "paper"})
+        paper_result = _paper_open_from_webhook(record, preview)
+        _WEBHOOK_CANDIDATES.append({**record, "mode": "paper",
+                                    "paper_opened": paper_result.get("opened"),
+                                    "paper_reason": paper_result.get("reason")})
         del _WEBHOOK_CANDIDATES[:-20]
         return {"accepted": True, "duplicate": False, "status_code": 200,
-                "mode": "paper", "sent_to_binance": False, "executed": False,
-                "reason": f"纸面模式：{live['reason']}，只记录候选，未发真单",
+                "mode": "paper", "sent_to_binance": False,
+                "executed": bool(paper_result.get("opened")),
+                "paper_trade_opened": bool(paper_result.get("opened")),
+                "paper_result": paper_result,
+                "reason": ("模拟仓已创建，未发送币安订单" if paper_result.get("opened")
+                           else f"信号已接收但未开模拟仓：{paper_result.get('reason')}"),
                 **record}
     # 即使部署环境误开启实盘，自动 webhook 也只生成待人工审核的订单预览，
     # 不允许外部信号绕过用户确认直接下单。

@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.7.0**。两路信号源：币安公开 K 线（BTC/ETH/SOL/XRP/DOGE 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.8.0**（在 v1.7.0 基础上增加 SQLite 自动模拟交易与后台持仓管理）。两路信号源：币安公开 K 线（BTC/ETH/SOL/XRP/DOGE 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -98,11 +98,12 @@ v1.4.0 把 MemeRadar / AVE BSC 热榜那路整个移除了：不拉 AVE 热榜�
 |---|---|
 | `GET /health` | 服务是否正常，含 `live_trading` / `paper_only` / `dry_run` 状态 |
 | `GET /signals` | 实时跑两路检查，返回统一信号列表、两路是否正常、BTC 是否配合、可开几单、被挡下几单及原因、跳过/报错的路（只读信号，默认不下单） |
-| `GET /paper` | 只读当前模拟盘账本 `paper-trading-5u.md` 的状态（Render 上账本不存在则返回空仓） |
+| `GET /paper` | 读取 SQLite 模拟信号、持仓、已平仓交易和事件记录 |
 | `POST /trade/dry-run` | 演练下单，只算预览，不发单 |
 | `POST /trade/live` | 实盘下单入口，默认被挡住（见上） |
 | `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.7.0），密钥认证，默认纸面模式 |
-| `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.7.0，见下） |
+| `POST /webhook/signal` | 本地 Trend Workbench 直推；v1.8.0 通过风控后自动创建模拟仓 |
+| `POST /paper/engine/run` | Worker 专用模拟仓管理接口，需要 `X-Paper-Engine-Token` |
 
 ## Webhook 直推（v1.7.0，本地工作台 → Render，不经 Telegram）
 
@@ -222,3 +223,41 @@ Muse/Trend Workbench 必须实际启动并产生本地行情/信号；watchdog �
 - 各币最小名义与步长按币安实际值：BTC 50 USDT / 0.001、ETH 20 / 0.001、SOL 5 / 0.01、XRP 5 / 0.1、DOGE 5 / 1。15 USDT 本金、止损 1% 时 SOL/XRP/DOGE 能开，ETH/LINK 类要止损 0.5% 才够，BTC 任何止损都开不了。
 - 本地 sender 也推这三个币（`local-sender/sender.py` 的 SYMBOLS），webhook 同样接受。
 - 5 USDT 模拟盘不受影响，仍只做 BTC/ETH；新币信号出现在 `/signals` 里也不会被模拟盘开仓。
+
+
+## v1.8.0：自动模拟交易升级（重要）
+
+本版本保留原有 `POST /webhook/signal` 地址、`X-Webhook-Secret` 认证和原始信号字段。
+通过原有趋势、BTC 配合、摆动止损、RR、仓位、最小名义和杠杆规则的信号，会直接创建 SQLite 模拟仓；Webhook 返回 `paper_trade_opened` 表示是否真正开仓。HTTP 200 只代表请求被处理，若风控拒绝或已有仓位，`paper_trade_opened` 仍为 false，并在 `paper_result.reason` 说明原因。
+
+模拟仓由 `/paper/engine/run` 按最新 1h 收盘价管理：止损全平、TP1 平一半、TP2 平剩余仓位。该版本按定时读取到的收盘价触发，不是交易所逐笔成交或 K 线盘中触发，回测/模拟结果会有偏差。手续费按双边各 0.05% 估算。
+
+### Render Web Service 配置
+
+- Build Command：`pip install -r requirements.txt`
+- Start Command：`uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1`
+- 添加 Persistent Disk，挂载路径 `/var/data`
+- 环境变量：
+  - `PAPER_DB_PATH=/var/data/paper-trading.sqlite3`
+  - `SIGNAL_WEBHOOK_SECRET`：沿用现有值，不要更换，除非同时更新 Muse 安全连接器
+  - `PAPER_ENGINE_TOKEN`：新建至少 32 位随机值，仅配置在 Render Web Service 和 Worker，不要放在 Muse Sender 或聊天中
+  - `AI_CAPITAL_USDT=15`（按当前模拟资金设置，可按用户确认调整）
+  - `LIVE_TRADING=false`、`DRY_RUN=true`（代码另有强制硬锁）
+
+### Render Background Worker
+
+创建独立 Background Worker，使用同一个 GitHub 仓库：
+
+- Build Command：`pip install -r requirements.txt`
+- Start Command：`python worker.py`
+- 环境变量：`APP_URL=https://你的WebService域名.onrender.com`、`PAPER_ENGINE_TOKEN=与WebService相同的随机值`、`ENGINE_INTERVAL_SECONDS=60`
+
+Worker 只调用受令牌保护的 `/paper/engine/run`，不会调用币安下单接口。不要把 `PAPER_ENGINE_TOKEN` 发给任何人。
+
+### 安全与已知限制
+
+- v1.8.0 的 `_live_trading_status()` 已代码级强制 `live_trading=false`、`paper_only=true`；即使环境变量误设为开启，自动路径也不会转为实盘。
+- 模拟开仓仍遵守 1% 风险预算、币种白名单、最小名义价值、最多 5x、RR 至少 1:2 等既有规则。15 USDT 模拟资金可能导致 BTC/ETH 信号因最小名义价值不足而被拒绝，这是预期风控，不应绕过。
+- 目前本地 Sender 产生的 `source=trend-workbench` 信号，Render 仍会使用 Render 获取的行情趋势进行二次校验；Muse 本地 API 并未被 Render 直接访问。
+- Worker 每轮使用 Render 拉取的公开行情 1h 最近收盘价管理模拟仓。若行情接口不可用，本轮不会更新仓位。
+- 请先在独立测试服务部署并确认 `/health` 版本 1.8.0、`/paper` 返回 SQLite 状态、Webhook 回执出现 `paper_trade_opened` 字段，再替换现有服务。
