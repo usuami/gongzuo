@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-render-signal-service — 两路信号统一服务（v1.8.0，纸面自动交易）
+render-signal-service — OKX 优先全 USDT 永续模拟交易（v1.8.1）
 
 只做信号统一和模拟记录。默认只做模拟，不下真单。
 
@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import requests
+import market_router
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -174,7 +175,7 @@ _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 # Authorization: Bearer <secret>，用 hmac.compare_digest 常量时间比较。
 # 未设该环境变量时端点直接关闭（503），绝不接受无密钥推送。
 # 密钥只从环境变量读，绝不写进代码、仓库、日志；日志里只记信号 id 和币种。
-WEBHOOK_ALLOWLIST = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
+WEBHOOK_ALLOWLIST: set[str] = set()  # 动态以 OKX 在线 USDT 线性 SWAP 合约列表为准
 # 币种 -> fetch_trend() 返回的趋势字段名，供 webhook 校验与回执共用。
 _TREND_KEY = {"BTCUSDT": "btc", "ETHUSDT": "eth", "SOLUSDT": "sol",
               "XRPUSDT": "xrp", "DOGEUSDT": "doge"}
@@ -277,15 +278,15 @@ def _paper_close_piece(conn: sqlite3.Connection, pos: sqlite3.Row,
 def _paper_engine_cycle() -> dict[str, Any]:
     """Close-based simulated position manager. It never calls Binance order APIs."""
     _paper_init()
-    trend = fetch_trend()
-    prices = {}
-    for key, symbol in (("btc", "BTCUSDT"), ("eth", "ETHUSDT"), ("sol", "SOLUSDT"), ("xrp", "XRPUSDT"), ("doge", "DOGEUSDT")):
-        prices[symbol] = ((trend.get(key) or {}).get("h1") or {}).get("last")
-    actions=[]
+    prices = {}; actions=[]; trend_errors=[]
     with _paper_connect() as conn:
         rows=conn.execute("SELECT * FROM paper_positions WHERE status='OPEN'").fetchall()
         for pos in rows:
-            price=prices.get(pos["symbol"])
+            try:
+                price=float(market_router.routed_candles(pos["symbol"],"1h",30)[-1]["close"])
+                prices[pos["symbol"]]=price
+            except Exception as exc:
+                trend_errors.append(f"{pos['symbol']}: {exc}"); price=None
             if not price or not math.isfinite(float(price)) or float(price)<=0:
                 actions.append({"signal_id":pos["signal_id"],"action":"skipped_no_price"}); continue
             price=float(price); side=pos["side"]
@@ -299,7 +300,12 @@ def _paper_engine_cycle() -> dict[str, Any]:
                 actions.append({"signal_id":pos["signal_id"],"action":"STOP_LOSS","exit":pos["stop"]})
                 continue
             if tp1_hit and not pos["tp1_done"]:
-                qty=min(float(pos["remaining_qty"]),float(pos["quantity"])/2.0)
+                try:
+                    preview_data=json.loads(pos["preview_json"] or "{}")
+                    tp1_base_qty=float(preview_data.get("tp1_quantity") or (float(pos["quantity"])/2.0))
+                except (ValueError, TypeError):
+                    tp1_base_qty=float(pos["quantity"])/2.0
+                qty=min(float(pos["remaining_qty"]),tp1_base_qty)
                 _paper_close_piece(conn,pos,qty,float(pos["tp1"]),"TP1_HALF_CLOSE")
                 conn.execute("UPDATE paper_positions SET tp1_done=1 WHERE id=?",(pos["id"],))
                 actions.append({"signal_id":pos["signal_id"],"action":"TP1_HALF_CLOSE","exit":pos["tp1"]})
@@ -313,7 +319,7 @@ def _paper_engine_cycle() -> dict[str, Any]:
             else:
                 conn.execute("UPDATE paper_positions SET last_price=? WHERE id=?",(price,pos["id"]))
         conn.commit()
-    return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":trend.get("ok"),"source_error":trend.get("error"),"checked_at":_now_iso()}
+    return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":not trend_errors,"source_error":"; ".join(trend_errors) or None,"checked_at":_now_iso()}
 
 
 def _paper_snapshot() -> dict[str, Any]:
@@ -361,14 +367,14 @@ def _live_trading_status() -> dict[str, Any]:
     本服务不实现提现；任何提现调用都不存在。
     """
     requested = _env_bool("LIVE_TRADING", False)
-    dry_run = True  # v1.8.0: force paper mode; live trading hard-locked in code.
+    dry_run = True  # v1.8.1: force paper mode; live trading hard-locked in code.
     has_key = bool(os.environ.get("BINANCE_API_KEY"))
     has_secret = bool(os.environ.get("BINANCE_API_SECRET"))
     base = {"live_trading_requested": requested, "dry_run": True,
             "binance_keys_present": bool(has_key and has_secret),
             "live_trading_hard_locked": True}
     return {**base, "live_trading": False, "paper_only": True,
-            "reason": "v1.8.0 实盘交易代码级硬锁：仅允许模拟交易"}
+            "reason": "v1.8.1 实盘交易代码级硬锁：仅允许模拟交易"}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "LIVE_TRADING 未开启（默认 false），只做模拟"}
@@ -389,94 +395,55 @@ def _round_down_qty(qty: float, step: float) -> float:
 
 
 def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
-    """按 5U 规则算出下单预览，不发任何请求、不记仓。
-
-    入参：symbol（BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT）、side（LONG/SHORT）、entry、stop、
-    tp1、tp2、equity_usdt（默认 AI 资金上限）。
-    校验：白名单、方向与止损/止盈顺序、RR >= 1:2（按 TP2 算）、
-    单笔风险 1%、名义仓位 = 风险 / 止损幅度、数量按步长向下取整、
-    名义价值 >= 该币最小名义（BTC 50、ETH 20、SOL/XRP/DOGE 5 USDT）、所需杠杆 <= 5x、TP1 能分出半仓。
-    非白名单币（含所有 Meme BSC 土狗）直接返回 paper_only，
-    理由写明“该币未在币安合约上线”。
-    """
-    symbol = str(payload.get("symbol") or "").strip().upper()
-    if symbol not in LIVE_ALLOWLIST:
+    """按 OKX USDT 线性永续合约规则计算纸面仓位；quantity 统一为基础币数量。"""
+    symbol = market_router.normalize_symbol(payload.get("symbol"))
+    try:
+        rules = market_router.instrument_size_rules(symbol)
+    except Exception as exc:
         return {"ok": False, "paper_only": True, "executed": False,
-                "symbol": symbol or None,
-                "reason": f"{symbol or '未知币'} 未在币安合约白名单 "
-                          "(仅 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT)，Meme BSC 土狗不在币安合约上线，"
-                          "币安上下不了，只能记模拟单"}
+                "symbol": symbol or None, "reason": f"OKX 合约规则不可用，拒绝开仓：{exc}"}
     side_raw = str(payload.get("side") or "LONG").strip().upper()
-    if side_raw in ("LONG", "BUY"):
-        side, binance_side = "LONG", "BUY"
-    elif side_raw in ("SHORT", "SELL"):
-        side, binance_side = "SHORT", "SELL"
-    else:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": f"side 只能是 LONG/SHORT，收到 {side_raw}"}
-    entry = _f(payload.get("entry"))
-    stop = _f(payload.get("stop"))
-    tp1 = _f(payload.get("tp1"))
-    tp2 = _f(payload.get("tp2"))
-    equity_requested = _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT)
-    equity = min(equity_requested, _AI_CAPITAL_USDT) if equity_requested and equity_requested > 0 else None
-    if entry is None or stop is None or tp1 is None or tp2 is None \
-            or equity is None or entry <= 0 or stop <= 0 \
-            or tp1 <= 0 or tp2 <= 0 or equity <= 0:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": "entry/stop/tp1/tp2/equity_usdt 必须都是大于 0 的数字"}
-    if side == "LONG" and not (stop < entry < tp1 < tp2):
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": "做多要求 stop < entry < tp1 < tp2，价格顺序不对"}
-    if side == "SHORT" and not (stop > entry > tp1 > tp2):
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": "做空要求 stop > entry > tp1 > tp2，价格顺序不对"}
-    stop_dist = abs(entry - stop)
-    tp2_dist = abs(tp2 - entry)
-    rr = tp2_dist / stop_dist if stop_dist else 0.0
-    if rr < 2.0:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": f"盈亏比 {rr:.2f} < 1:2，按 5U 规则不开单"}
-    risk_usdt = equity * RISK_PER_TRADE
-    stop_frac = stop_dist / entry
-    nominal = risk_usdt / stop_frac if stop_frac else 0.0
-    step = LIVE_ALLOWLIST[symbol]["step"]
-    qty = _round_down_qty(nominal / entry, step)
+    if side_raw in ("LONG", "BUY"): side, binance_side = "LONG", "BUY"
+    elif side_raw in ("SHORT", "SELL"): side, binance_side = "SHORT", "SELL"
+    else: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "side 只能是 LONG/SHORT"}
+    entry, stop, tp1, tp2 = (_f(payload.get(k)) for k in ("entry", "stop", "tp1", "tp2"))
+    eq_req = _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT)
+    equity = min(eq_req, _AI_CAPITAL_USDT) if eq_req and eq_req > 0 else None
+    if any(v is None or v <= 0 for v in (entry, stop, tp1, tp2, equity)):
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "entry/stop/tp1/tp2/equity_usdt 必须都是大于 0 的数字"}
+    if side == "LONG" and not stop < entry < tp1 < tp2:
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "做多要求 stop < entry < tp1 < tp2"}
+    if side == "SHORT" and not stop > entry > tp1 > tp2:
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "做空要求 stop > entry > tp1 > tp2"}
+    stop_frac = abs(entry-stop)/entry
+    rr = abs(tp2-entry)/abs(entry-stop)
+    if rr < 2.0: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"盈亏比 {rr:.2f} < 1:2"}
+    risk = equity * RISK_PER_TRADE
+    nominal = risk/stop_frac if stop_frac else 0.0
+    ctval, lot, minsz = rules["ctVal"], rules["lotSz"], rules["minSz"]
+    if rules["ctValCcy"] not in (rules.get("baseCcy"), symbol[:-4], "", "USDT"):
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"合约面值币种 {rules['ctValCcy']} 与基础币 {rules.get('baseCcy')} 不一致，拒绝错误估算"}
+    contract_value_usdt = ctval * entry
+    contracts = math.floor((nominal / contract_value_usdt) / lot + 1e-10) * lot if contract_value_usdt > 0 else 0
+    if contracts < minsz:
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"按 1% 风险计算合约张数 {contracts:g} 低于 OKX 最小张数 {minsz:g}"}
+    qty = contracts * ctval
     notional = qty * entry
-    min_notional = MIN_NOTIONAL_BY_SYMBOL.get(symbol, MIN_NOTIONAL_USDT)
-    if qty <= 0 or notional < min_notional:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": f"算出的数量 {qty} / 名义价值 {notional:.2f} USDT "
-                          f"低于 {symbol} 币安合约最小名义价值 {min_notional} USDT，"
-                          "本金太小开不了这单（小本金时常因最小名义价值被挡，"
-                          "需等本金变大或止损更近）"}
-    leverage_needed = nominal / equity if equity else 0.0
+    leverage_needed = notional / equity
     if leverage_needed > MAX_LEVERAGE:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": f"所需杠杆 {leverage_needed:.1f}x 超过上限 "
-                          f"{MAX_LEVERAGE}x，按 5U 规则不开单"}
-    leverage = max(1, math.ceil(leverage_needed))
-    tp1_qty = _round_down_qty(qty / 2.0, step)
-    if tp1_qty < step:
-        return {"ok": False, "paper_only": False, "symbol": symbol,
-                "reason": f"数量 {qty} 太小，分不出 TP1 半仓（步长 {step}），不开单"}
-    return {
-        "ok": True, "paper_only": False, "symbol": symbol, "side": side,
-        "binance_side": binance_side, "entry": entry, "stop": stop,
-        "tp1": tp1, "tp2": tp2, "equity_usdt": equity,
-        "ai_capital_usdt": _AI_CAPITAL_USDT,
-        "capital_capped": bool(equity_requested and equity_requested > _AI_CAPITAL_USDT),
-        "risk_usdt": round(risk_usdt, 4),
-        "stop_distance_pct": round(stop_frac * 100, 4),
-        "reward_risk": round(rr, 2),
-        "nominal_usdt": round(nominal, 2),
-        "quantity": qty, "notional_usdt": round(notional, 2),
-        "tp1_quantity": tp1_qty,
-        "tp2_quantity": round(qty - tp1_qty, 6),
-        "leverage": leverage,
-        "order_type": "MARKET",
-        "stop_type": "STOP_MARKET", "tp_type": "TAKE_PROFIT_MARKET",
-    }
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"所需杠杆 {leverage_needed:.2f}x 超过上限 {MAX_LEVERAGE}x"}
+    tp1_contracts = math.floor((contracts/2)/lot)*lot
+    if tp1_contracts < minsz:
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "合约张数太少，无法按最小步长拆分 TP1 半仓"}
+    return {"ok":True,"paper_only":True,"symbol":symbol,"side":side,"binance_side":binance_side,
+            "exchange":"OKX","instId":rules["instId"],"entry":entry,"stop":stop,"tp1":tp1,"tp2":tp2,
+            "equity_usdt":equity,"ai_capital_usdt":_AI_CAPITAL_USDT,"capital_capped":bool(eq_req and eq_req>_AI_CAPITAL_USDT),
+            "risk_usdt":round(risk,6),"stop_distance_pct":round(stop_frac*100,4),"reward_risk":round(rr,2),
+            "nominal_usdt":round(nominal,4),"quantity":qty,"base_quantity":qty,"contracts":contracts,
+            "contract_value":ctval,"contract_value_currency":rules["ctValCcy"],"lot_size":lot,"min_contracts":minsz,
+            "notional_usdt":round(notional,4),"tp1_quantity":tp1_contracts*ctval,
+            "tp2_quantity":round(qty-tp1_contracts*ctval,12),"leverage":max(1,math.ceil(leverage_needed)),
+            "order_type":"PAPER_MARKET","stop_type":"PAPER_STOP","tp_type":"PAPER_TAKE_PROFIT"}
 
 
 def _binance_futures_signed_request(method: str, path: str,
@@ -510,77 +477,12 @@ def _binance_futures_signed_request(method: str, path: str,
 
 
 def execute_live_order(order: dict[str, Any]) -> dict[str, Any]:
-    """实盘下单（v1.4.0 已实现，但默认关闭）。
-
-    守卫顺序：白名单与 5U 校验（_build_order_preview）→ 实盘开关
-    （LIVE_TRADING=true 且 DRY_RUN=false 且 Key 齐全）→ 最多 1 个实盘仓
-    → 先设杠杆，再市价开仓，再挂止损（STOP_MARKET 全平）和止盈
-    （TP1 减半仓 TAKE_PROFIT_MARKET，TP2 全平 TAKE_PROFIT_MARKET）。
-    DRY_RUN=true 或开关未开时只返回预览，绝不发请求。非白名单币
-    永远走模拟，不会发到币安。提现不在本服务的能力范围内，没有任何
-    提现调用。
-    """
-    preview = _build_order_preview(order)
-    if not preview.get("ok"):
-        return {"executed": False, "dry_run": _dry_run_enabled(),
-                "sent_to_binance": False, **preview}
-    status = _live_trading_status()
-    if not status["live_trading"]:
-        return {"executed": False, "dry_run": status["dry_run"],
-                "sent_to_binance": False, "preview": preview,
-                "reason": f"实盘未开启：{status['reason']}，只返回预览，未发单"}
-    symbol = preview["symbol"]
-    if _OPEN_LIVE_POSITIONS and symbol not in _OPEN_LIVE_POSITIONS:
-        return {"executed": False, "dry_run": False, "sent_to_binance": False,
-                "preview": preview,
-                "reason": "已有 1 个实盘仓在持仓中，最多只持 1 仓，不开新单"}
-    try:
-        # 1) 设杠杆（仅合约权限，不涉及提现）。
-        _binance_futures_signed_request(
-            "POST", "/fapi/v1/leverage",
-            {"symbol": symbol, "leverage": preview["leverage"]})
-        # 2) 市价开仓。
-        entry_resp = _binance_futures_signed_request(
-            "POST", "/fapi/v1/order",
-            {"symbol": symbol, "side": preview["binance_side"],
-             "type": "MARKET", "quantity": preview["quantity"]})
-        # 3) 止损：STOP_MARKET，全平。
-        sl_resp = _binance_futures_signed_request(
-            "POST", "/fapi/v1/order",
-            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
-             "type": "STOP_MARKET", "stopPrice": preview["stop"],
-             "closePosition": "true"})
-        # 4) TP1：减半仓。
-        tp1_resp = _binance_futures_signed_request(
-            "POST", "/fapi/v1/order",
-            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
-             "type": "TAKE_PROFIT_MARKET", "stopPrice": preview["tp1"],
-             "quantity": preview["tp1_quantity"], "reduceOnly": "true"})
-        # 5) TP2：剩余全平。
-        tp2_resp = _binance_futures_signed_request(
-            "POST", "/fapi/v1/order",
-            {"symbol": symbol, "side": "SELL" if preview["binance_side"] == "BUY" else "BUY",
-             "type": "TAKE_PROFIT_MARKET", "stopPrice": preview["tp2"],
-             "closePosition": "true"})
-    except Exception as e:
-        return {"executed": False, "dry_run": False, "sent_to_binance": True,
-                "preview": preview,
-                "reason": f"币安下单中途失败（可能已部分成交，请立即去币安 App 查持仓/委托）：{e}",
-                "warning": "部分委托可能已成交，不要重复下单，先去币安 App 核对"}
-    _OPEN_LIVE_POSITIONS[symbol] = {
-        "side": preview["side"], "quantity": preview["quantity"],
-        "entry_order_id": entry_resp.get("orderId"),
-        "time": _now_iso(),
-    }
-    return {"executed": True, "dry_run": False, "sent_to_binance": True,
-            "preview": preview,
-            "entry_order": {k: entry_resp.get(k) for k in ("orderId", "symbol", "side", "status", "executedQty", "avgPrice") if k in entry_resp},
-            "stop_order": {k: sl_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in sl_resp},
-            "tp1_order": {k: tp1_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in tp1_resp},
-            "tp2_order": {k: tp2_resp.get(k) for k in ("orderId", "symbol", "side", "status") if k in tp2_resp}}
+    """Permanent safety stop for this paper-only release."""
+    return {"executed": False, "sent_to_binance": False, "paper_only": True,
+            "live_trading": False,
+            "reason": "v1.8.1 实盘下单函数已硬锁；本版本只允许模拟交易。"}
 
 
-# ---------------------------------------------------------------- 工具
 def _f(v: Any, default: Optional[float] = None) -> Optional[float]:
     try:
         if v is None or v == "":
@@ -728,161 +630,35 @@ def fetch_telegram() -> dict[str, Any]:
 _LAST_TREND_CLOSES: dict[str, dict[str, list[float]]] = {}
 
 
-def fetch_trend() -> dict[str, Any]:
-    """直调币安公开 K 线查 BTC/ETH/SOL/XRP/DOGE 的 1h/4h，算 BTC 是否配合。
-
-    无需 Key、无 Node、无本地服务。优先级 v1.3.2：
-    1) api.binance.com/api/v3/klines，2) data-api.binance.vision/api/v3/klines，
-    3) OKX 公开 K 线，4) Kraken 公开 OHLC。按顺序逐个尝试，第一个
-    成功即用，实际用的是哪一路写在 trend.endpoint_used 里。币安放第一
-    是因为下单在币安，价格与币安一致；OKX/Kraken 是币安在 Render 上
-    被地区限制（451 / 418）时的兜底。
-    四路都失败才跳过这步、记入 error，不停服务；此时 btc_cooperates
-    为 None，各币新单按保守规则不开。
-    BTC 配合规则不变：1h 最近收盘价高于 20 根前收盘价，且 4h 最近
-    收盘价不低于 20 根前收盘价。
-    """
-    out: dict[str, Any] = {
-        "source": "trend-klines",
-        "ok": False,
-        "btc_cooperates": None,
-        "btc": {},
-        "eth": {},
-        "sol": {},
-        "xrp": {},
-        "doge": {},
-        "error": None,
-    }
-
-    # OKX instId / Kraken pair 对照；Kraken interval 以分钟计。
-    _MAP = {
-        "BTCUSDT": {"okx": "BTC-USDT", "kraken": "XBTUSD"},
-        "ETHUSDT": {"okx": "ETH-USDT", "kraken": "ETHUSD"},
-        "SOLUSDT": {"okx": "SOL-USDT", "kraken": "SOLUSD"},
-        "XRPUSDT": {"okx": "XRP-USDT", "kraken": "XRPUSD"},
-        "DOGEUSDT": {"okx": "DOGE-USDT", "kraken": "DOGEUSD"},
-    }
-    _BAR = {"1h": {"okx": "1H", "kraken": "60"},
-            "4h": {"okx": "4H", "kraken": "240"}}
-
-    def closes(symbol: str, interval: str) -> list[float]:
-        # 按优先级逐个尝试：1) 币安 api.binance.com，2) 币安 vision，
-        # 3) OKX，4) Kraken。第一个成功（>= 21 根收盘价）即返回，
-        # 并把实际用的接口写进 out["endpoint_used"]。
-        last_err: Optional[Exception] = None
-
-        # 1) + 2) 币安两路：K 线已按时间正序，收盘价在每根第 5 列。
-        for base_url, label in (
-                (BINANCE_KLINES_URL, "币安"),
-                (BINANCE_VISION_KLINES_URL, "币安 vision")):
-            try:
-                resp = requests.get(
-                    base_url,
-                    params={"symbol": symbol,
-                            "interval": interval, "limit": 100},
-                    timeout=15,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                if isinstance(data, list):
-                    result = [_f(row[4]) for row in data
-                              if isinstance(row, (list, tuple)) and len(row) >= 5]
-                    result = [c for c in result if c is not None]
-                    if len(result) >= 21:
-                        out["endpoint_used"] = base_url
-                        return result
-                    last_err = ValueError(
-                        f"{label} 返回 K 线不足 21 根（{len(result)} 根）")
-                else:
-                    last_err = ValueError(f"{label} 返回异常：{str(data)[:200]}")
-            except Exception as e:
-                last_err = e
-
-        # 3) OKX：返回最新在前，倒序后按时间正序取收盘价（每根第 5 列）。
-        try:
-            resp = requests.get(
-                OKX_CANDLES_URL,
-                params={"instId": _MAP[symbol]["okx"],
-                        "bar": _BAR[interval]["okx"], "limit": 100},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict) and data.get("code") == "0" \
-                    and isinstance(data.get("data"), list):
-                result = [_f(row[4]) for row in reversed(data["data"])
-                          if isinstance(row, (list, tuple)) and len(row) >= 5]
-                result = [c for c in result if c is not None]
-                if len(result) >= 21:
-                    out["endpoint_used"] = OKX_CANDLES_URL
-                    return result
-                last_err = ValueError(
-                    f"OKX 返回 K 线不足 21 根（{len(result)} 根）")
-            else:
-                last_err = ValueError(f"OKX 返回异常：{str(data)[:200]}")
-        except Exception as e:
-            last_err = e
-
-        # 4) Kraken：返回已按时间正序，取最后 100 根收盘价（每根第 5 列）。
-        try:
-            resp = requests.get(
-                KRAKEN_OHLC_URL,
-                params={"pair": _MAP[symbol]["kraken"],
-                        "interval": _BAR[interval]["kraken"]},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict) and not data.get("error") \
-                    and isinstance(data.get("result"), dict):
-                rows = next((v for v in data["result"].values()
-                             if isinstance(v, list)), [])
-                result = [_f(row[4]) for row in rows[-100:]
-                          if isinstance(row, (list, tuple)) and len(row) >= 5]
-                result = [c for c in result if c is not None]
-                if len(result) >= 21:
-                    out["endpoint_used"] = KRAKEN_OHLC_URL
-                    return result
-                last_err = ValueError(
-                    f"Kraken 返回 K 线不足 21 根（{len(result)} 根）")
-            else:
-                last_err = ValueError(f"Kraken 返回异常：{str(data)[:200]}")
-        except Exception as e:
-            last_err = e
-        raise RuntimeError(f"四路 K 线都失败：{last_err}")
-
+def fetch_trend(symbols: Optional[list[str]] = None) -> dict[str, Any]:
+    """OKX USDT 永续优先，Binance USDⓈ-M 永续备用；只读取已收盘 K 线。"""
+    requested = [market_router.normalize_symbol(x) for x in (symbols or ["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","DOGEUSDT"])]
+    if "BTCUSDT" not in requested: requested.append("BTCUSDT")
+    out: dict[str, Any] = {"source":"OKX-first-futures-klines","ok":False,"btc_cooperates":None,"markets":{},"error":None,"endpoint_used":{}}
+    global _LAST_TREND_CLOSES
+    _LAST_TREND_CLOSES = globals().get("_LAST_TREND_CLOSES", {})
     try:
-        for symbol, key in (("BTCUSDT", "btc"), ("ETHUSDT", "eth"),
-                            ("SOLUSDT", "sol"), ("XRPUSDT", "xrp"),
-                            ("DOGEUSDT", "doge")):
-            h1_closes = closes(symbol, "1h")
-            h4_closes = closes(symbol, "4h")
-            _LAST_TREND_CLOSES[symbol] = {"1h": h1_closes, "4h": h4_closes}
-            h1 = _trend_from_closes(h1_closes)
-            h4 = _trend_from_closes(h4_closes)
-            aligned = h1["up"] is not None and h4["up"] is not None and h1["up"] == h4["up"]
-            out[key] = {
-                "symbol": symbol,
-                "h1": h1,
-                "h4": h4,
-                "trend_1h_up": h1["up"],
-                "trend_4h_up": h4["up"],
-                "aligned": aligned,
-                "direction": (
-                    "LONG" if (aligned and h1["up"])
-                    else "SHORT" if (aligned and h1["up"] is False)
-                    else None
-                ),
-            }
-        btc = out["btc"]
-        # BTC 配合 = 1h 最近收盘价高于 20 根前收盘价，且 4h 最近收盘价不低于 20 根前收盘价
-        if btc["h1"]["up"] is not None and btc["h4"]["up"] is not None:
-            h1_up = btc["h1"]["last"] > btc["h1"]["prev20"]
-            h4_not_down = btc["h4"]["last"] >= btc["h4"]["prev20"]
-            out["btc_cooperates"] = bool(h1_up and h4_not_down)
-        out["ok"] = True
-    except Exception as e:
-        out["error"] = f"trend klines fetch failed: {e}"
+        for symbol in dict.fromkeys(requested):
+            market={}
+            for interval in ("1h","4h"):
+                candles=market_router.routed_candles(symbol,interval,100)
+                closes=[float(x["close"]) for x in candles]
+                if len(closes)<21: raise RuntimeError(f"{symbol} {interval} K线不足21根")
+                market[interval]=_trend_from_closes(closes)
+                _LAST_TREND_CLOSES[symbol]={**_LAST_TREND_CLOSES.get(symbol,{}),interval:closes}
+                out["endpoint_used"][f"{symbol}:{interval}"]=candles[-1].get("source")
+            h1,h4=market["1h"],market["4h"]
+            aligned=h1["up"] is not None and h4["up"] is not None and h1["up"]==h4["up"]
+            item={"symbol":symbol,"h1":h1,"h4":h4,"trend_1h_up":h1["up"],"trend_4h_up":h4["up"],
+                  "aligned":aligned,"direction":"LONG" if aligned and h1["up"] else "SHORT" if aligned and h1["up"] is False else None}
+            out["markets"][symbol]=item
+            alias=_TREND_KEY.get(symbol)
+            if alias: out[alias]=item
+        btc=out["markets"].get("BTCUSDT",{})
+        if btc.get("h1",{}).get("up") is not None and btc.get("h4",{}).get("up") is not None:
+            out["btc_cooperates"]=bool(btc["h1"]["last"]>btc["h1"]["prev20"] and btc["h4"]["last"]>=btc["h4"]["prev20"])
+        out["ok"]=True
+    except Exception as e: out["error"]=f"OKX/Binance futures K线获取失败：{e}"
     return out
 
 
@@ -1074,7 +850,7 @@ def _check_fee_admin(x_admin_token: Optional[str]) -> Optional[JSONResponse]:
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.8.0")
+app = FastAPI(title="NEXUS QUANT", version="1.8.1")
 
 
 @app.get("/fees")
@@ -1232,7 +1008,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "render-signal-service",
-        "version": "1.8.0",
+        "version": "1.8.1",
         "ai_capital_usdt": round(_AI_CAPITAL_USDT, 4),
         "ai_risk_budget_usdt": round(_AI_CAPITAL_USDT * RISK_PER_TRADE, 4),
         "paper_only": live["paper_only"],
@@ -1246,6 +1022,24 @@ def health() -> dict[str, Any]:
         "no_binance_keys": not bool(os.environ.get("BINANCE_API_KEY")),
         "time_utc": _now_iso(),
     }
+
+
+@app.get("/market/universe")
+def market_universe() -> dict[str, Any]:
+    """动态返回 OKX 在线 USDT 线性 SWAP 合约；Binance 标记是否可备用。"""
+    try:
+        okx_items = market_router.get_okx_universe()
+        try: binance_items = market_router.get_binance_universe(); binance_ok = True
+        except Exception as exc: binance_items = {}; binance_ok = False; binance_error = str(exc)
+        symbols = sorted(okx_items)
+        return {"ok": True, "primary": "OKX", "fallback": "Binance USDⓈ-M Futures",
+                "market_type": "USDT linear perpetual SWAP", "count": len(symbols),
+                "binance_metadata_available": binance_ok,
+                "binance_fallback_count": sum(1 for x in symbols if x in binance_items),
+                "symbols": symbols, "binance_error": None if binance_ok else binance_error,
+                "cached_seconds": 600}
+    except Exception as exc:
+        return {"ok": False, "primary": "OKX", "count": 0, "symbols": [], "error": str(exc)}
 
 
 @app.get("/signals")
@@ -1300,7 +1094,7 @@ def signals() -> dict[str, Any]:
         "rules": {
             "risk_per_trade": "本金的 1%",
             "max_open_positions": 1,
-            "trend": "BTC/ETH/SOL/XRP/DOGE 趋势单：1h 与 4h 同向、价格突破近期高/低点、止损/止盈按摆动高低点定，RR >= 1:2，可加杠杆（杠杆只是按风险倒推的倍数），TP1 卖一半，TP2 全平；做多要求 BTC 配合",
+            "trend": "OKX 在线 USDT 线性永续动态币池；1h/4h 同向，摆动止损，RR >= 1:2，风险 1%，杠杆 <= 5x；做多要求 BTC 配合",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
         },
@@ -1415,7 +1209,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     守卫顺序：字段与方向 → 时间戳新鲜度 → 趋势配合/同向 → 价格贴近市价
     → 摆动止损/止盈与 RR → 仓位与杠杆（复用 _build_order_preview 的校验）。
     """
-    symbol = str(payload.get("symbol") or "").strip().upper()
+    symbol = market_router.normalize_symbol(payload.get("symbol"))
     direction = str(payload.get("direction") or "").strip().upper()
     if direction not in ("LONG", "SHORT"):
         return {"ok": False, "reason": f"direction 只能是 long/short，收到 {direction}"}
@@ -1426,8 +1220,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
         return {"ok": False,
                 "reason": f"已有 1 个实盘仓在持仓中（{list(_OPEN_LIVE_POSITIONS)}），"
                           "最多只持 1 仓，不开新单"}
-    key = _TREND_KEY.get(symbol, "btc")
-    t = trend.get(key) or {}
+    t = (trend.get("markets") or {}).get(symbol) or trend.get(_TREND_KEY.get(symbol, "")) or {}
     if trend.get("btc_cooperates") is None:
         return {"ok": False, "reason": "趋势 K 线拉取失败，BTC 趋势未知，保守不开单"}
     if direction == "LONG" and trend.get("btc_cooperates") is not True:
@@ -1457,9 +1250,15 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     preview = _build_order_preview(order_payload)
     if not preview.get("ok"):
         return {"ok": False, "reason": preview.get("reason")}
-    fee_estimate = _fee_estimate_for_notional(
-        symbol, float(preview["notional_usdt"])
-    )
+    # Paper fee model is explicit and deterministic; do not call private Binance
+    # account endpoints for a paper-only OKX simulation.
+    paper_taker_rate = 0.0005
+    paper_fee = float(preview["notional_usdt"]) * paper_taker_rate * 2
+    fee_estimate = {"symbol": symbol, "notional_usdt": preview["notional_usdt"],
+                    "taker_rate": paper_taker_rate, "actual_account_rate": False,
+                    "fee_source": "paper simulation assumption (0.05% each side)",
+                    "round_trip_fee_estimate_usdt": round(paper_fee, 8),
+                    "excludes": ["funding", "slippage", "liquidation fees"]}
     return {"ok": True, "preview": preview, "swing": swing,
             "fee_estimate_usdt": fee_estimate["round_trip_fee_estimate_usdt"],
             "fee_estimate": fee_estimate,
@@ -1497,6 +1296,9 @@ def trade_live(payload: dict = Body(...),
     绝不发单。非白名单币永远只记模拟。
     """
     payload = payload or {}
+    return {"executed":False,"dry_run":True,"sent_to_binance":False,
+            "live_trading":False,"paper_only":True,
+            "reason":"本版本实盘交易永久硬锁；只允许模拟交易。"}
     confirm_token = os.environ.get("NEXUS_TRADE_CONFIRMATION_TOKEN", "")
     if not confirm_token or not x_trade_confirmation_token or not hmac.compare_digest(
             x_trade_confirmation_token, confirm_token):
@@ -1533,7 +1335,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     认证：请求头 X-Webhook-Secret 或 Authorization: Bearer <secret>，
     密钥是 Render 环境变量 SIGNAL_WEBHOOK_SECRET；未设则端点关闭（503），
     密钥不对则 401。密钥绝不进日志、绝不进返回值。
-    入参：symbol（仅 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT）、direction（long/short）、
+    入参：symbol（OKX 在线 USDT 线性 SWAP，例如 BTCUSDT 或 BTC-USDT-SWAP）、direction（long/short）、
     price（数字）、source（须为 trend-workbench）、ts（ISO 时间戳，
     超过 5 分钟视为过期）、id（唯一信号 id，1 小时内重复只记一次）。
     校验通过后按摆动高低点算止损/止盈（TP1=1R、TP2=2R），再走同一套
@@ -1550,11 +1352,11 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                                      "status_code": status_code})
     payload = payload or {}
     symbol = str(payload.get("symbol") or "").strip().upper()
-    if symbol not in WEBHOOK_ALLOWLIST:
-        return JSONResponse(status_code=400,
-                            content={"accepted": False, "status_code": 400,
-                                     "reason": f"symbol 只接受 BTCUSDT/ETHUSDT/SOLUSDT/XRPUSDT/DOGEUSDT，收到 {symbol or '空'}"
-                                               "（Meme 币不在币安合约上线，下不了单）"})
+    try:
+        symbol = market_router.normalize_symbol(symbol)
+        market_router.get_instrument(symbol)
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"accepted":False,"status_code":400,"reason":f"仅接受 OKX 在线 USDT 线性永续合约：{exc}"})
     if str(payload.get("source") or "").strip() != "trend-workbench":
         return JSONResponse(status_code=400,
                             content={"accepted": False, "status_code": 400,
@@ -1590,8 +1392,8 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                                      "reason": f"信号时间戳已过期 {age:.0f} 秒（超过 5 分钟），不开单"})
     # 先完成行情校验，再登记去重。若行情接口临时异常导致请求 5xx，
     # 本地发送器可以安全重试，不会被“提前记为已收到”永久吞掉。
-    trend = fetch_trend()
-    check = _validate_webhook_signal(payload, trend)
+    trend = fetch_trend([symbol, "BTCUSDT"])
+    check = _validate_webhook_signal({**payload, "symbol": symbol}, trend)
     _WEBHOOK_SEEN_IDS[signal_id] = now
     # 清掉 1 小时以上的去重记录，避免内存一直涨。
     for old_id in [k for k, v in _WEBHOOK_SEEN_IDS.items()

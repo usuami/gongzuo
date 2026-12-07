@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Background Worker for v1.8.0 paper-position management.
+"""Render Background Worker for v1.8.1 paper-position management.
 
 Required env: APP_URL, PAPER_ENGINE_TOKEN. Optional: ENGINE_INTERVAL_SECONDS.
 This worker calls only the authenticated paper engine endpoint; it never calls

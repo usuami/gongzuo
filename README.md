@@ -2,7 +2,7 @@
 
 只做信号统一和模拟记录，**默认不下真单、不连钱包、不花真钱**。纯 Python，无 Node、无本地服务、无子进程，Render 512 MB 单实例可正常运行。
 
-当前版本：**v1.8.0**（在 v1.7.0 基础上增加 SQLite 自动模拟交易与后台持仓管理）。两路信号源：币安公开 K 线（BTC/ETH/SOL/XRP/DOGE 趋势，主）> OKX 公开 K 线 > Kraken 公开 OHLC、Telegram 频道四哥AI监控（@binanceai888）。**下单功能已实现，但默认关闭、只演练不发单**（用户原话：先不下）。**v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
+当前版本：**v1.8.1**。OKX 在线 USDT 线性永续合约为动态币池与主要 K 线源，Binance USDⓈ-M Futures 仅在对应合约存在时作为 K 线备用；保留 Telegram 频道信号过滤。**本版本只做模拟交易，真实下单路径已硬锁。****v1.5.0 新增本地 Trend Workbench 直推 Webhook**，v1.6.0 改进推送可靠性，v1.7.0 新增 SOL/XRP/DOGE 纸面演练：`POST /webhook/signal`，本地工作台出信号直接推给 Render，不经 Telegram 中转下单；认证用 `SIGNAL_WEBHOOK_SECRET`，默认纸面模式。
 
 ## Meme 那路为什么去掉了
 
@@ -102,7 +102,7 @@ v1.4.0 把 MemeRadar / AVE BSC 热榜那路整个移除了：不拉 AVE 热榜�
 | `POST /trade/dry-run` | 演练下单，只算预览，不发单 |
 | `POST /trade/live` | 实盘下单入口，默认被挡住（见上） |
 | `POST /webhook/signal` | 本地 Trend Workbench 直推信号入口（v1.7.0），密钥认证，默认纸面模式 |
-| `POST /webhook/signal` | 本地 Trend Workbench 直推；v1.8.0 通过风控后自动创建模拟仓 |
+| `POST /webhook/signal` | 本地 Trend Workbench 直推；OKX 动态 USDT-SWAP 币种通过风控后自动创建模拟仓 |
 | `POST /paper/engine/run` | Worker 专用模拟仓管理接口，需要 `X-Paper-Engine-Token` |
 
 ## Webhook 直推（v1.7.0，本地工作台 → Render，不经 Telegram）
@@ -260,4 +260,23 @@ Worker 只调用受令牌保护的 `/paper/engine/run`，不会调用币安下�
 - 模拟开仓仍遵守 1% 风险预算、币种白名单、最小名义价值、最多 5x、RR 至少 1:2 等既有规则。15 USDT 模拟资金可能导致 BTC/ETH 信号因最小名义价值不足而被拒绝，这是预期风控，不应绕过。
 - 目前本地 Sender 产生的 `source=trend-workbench` 信号，Render 仍会使用 Render 获取的行情趋势进行二次校验；Muse 本地 API 并未被 Render 直接访问。
 - Worker 每轮使用 Render 拉取的公开行情 1h 最近收盘价管理模拟仓。若行情接口不可用，本轮不会更新仓位。
-- 请先在独立测试服务部署并确认 `/health` 版本 1.8.0、`/paper` 返回 SQLite 状态、Webhook 回执出现 `paper_trade_opened` 字段，再替换现有服务。
+- 请先在独立测试服务部署并确认 `/health` 版本 1.8.1、`/paper` 返回 SQLite 状态、Webhook 回执出现 `paper_trade_opened` 字段，再替换现有服务。
+
+
+## v1.8.1 OKX-first full USDT perpetual paper mode
+
+- Tradable universe is discovered dynamically from OKX public SWAP instruments: live, USDT-settled linear perpetuals only.
+- OKX closed candles are primary. Binance USDⓈ-M Futures candles are fallback only when the exact USDT perpetual exists on Binance. Spot candles are never used as futures fallback.
+- Webhook accepts normalized `BASEUSDT` or `BASE-USDT-SWAP` symbols only when present in the OKX universe.
+- Contract sizing uses OKX `ctVal`, `ctValCcy`, `lotSz`, and `minSz`; paper PnL quantity is converted to base-asset units.
+- `/market/universe` lists the dynamic market pool and Binance fallback coverage.
+- Paper worker fetches marks only for currently open positions. If both exchanges fail, it does not invent a price.
+- `/trade/live` is hard-rejected in code. No live order path is enabled in this release.
+- This release still allows one open paper position globally, preserving the existing risk guard.
+
+
+### Local Sender full-universe scan
+
+- `TREND_SYMBOLS=ALL` is the default: the sender reads `/market/universe` from Render and rotates through the complete OKX USDT-SWAP universe.
+- `SYMBOL_SCAN_BATCH=20` controls how many symbols are checked per sender run (1-100). At a one-minute schedule, 20 symbols/run means a pool of 200 symbols is revisited about every 10 minutes.
+- Set `TREND_SYMBOLS=BTCUSDT,ETHUSDT` to pin a smaller list. Workbench must support the requested symbol in `/api/candles`; unsupported symbols are logged and skipped.
