@@ -8,8 +8,8 @@ def _mock_rules():
     return old
 
 class V193Tests(unittest.TestCase):
-    def test_version_strings_are_1_9_4(self):
-        self.assertEqual(main.app.version, "1.9.4")
+    def test_version_strings_are_1_9_5(self):
+        self.assertEqual(main.app.version, "1.9.5")
 
     def test_rr_exactly_2r_passes_with_epsilon(self):
         # ETH 1.0% stop synthetic case from v1.9.2 testing: exact RR is 2.0,

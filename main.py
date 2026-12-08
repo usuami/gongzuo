@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.4）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.5）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -941,7 +941,7 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.9.4")
+app = FastAPI(title="NEXUS QUANT", version="1.9.5")
 
 
 # ---------------------------------------------------------------- v1.8.3 修复
@@ -1007,7 +1007,7 @@ def head_root():
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
-    return {"ok": True, "version": "1.9.4", "mode": "paper_or_live_switchable",
+    return {"ok": True, "version": "1.9.5", "mode": "paper_or_live_switchable",
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
             "paper_db_persistent": _db_persistent(), "paper_db_connected": _paper_db_connected(), "paper_db_backend": "postgresql" if DATABASE_URL else "sqlite", "paper_db_path": ("Supabase PostgreSQL" if DATABASE_URL else PAPER_DB_PATH),

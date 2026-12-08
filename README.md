@@ -1,4 +1,4 @@
-# NEXUS QUANT v1.9.4 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v1.9.5 — OKX only / Supabase PostgreSQL persistence
 
 本版本基于用户上传的 `gongzuo-main 3.zip`（原始项目 v1.9.3）修改。交易市场仍仅使用 OKX USDT 线性永续合约；模拟交易账本现支持 Supabase PostgreSQL，未配置数据库时继续兼容 SQLite 本地开发。
 
