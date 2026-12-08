@@ -128,11 +128,16 @@ class PaperFlowTests(unittest.TestCase):
         res = self._tick(gap)
         self.assertAlmostEqual(res["actions"][0]["exit"], gap)
 
-    def test_legacy_position_keeps_old_behaviour(self):
+    def test_legacy_position_gets_ladder_protection(self):
+        # v2.0.0-p9：老仓（没有 risk_model、没有 atr）不再保持旧行为，
+        # 阶梯用 |entry - 当前止损| 当 1R（止损从没动过，就是原始止损），
+        # 浮盈到 1R 以上止损移到锁定 +0.5R。TP1 102 先平半仓，再走阶梯。
         main._paper_open_from_webhook({"signal_id": "old", "symbol": "AAAUSDT", "direction": "LONG"},
                                       {"entry": 100, "stop": 98, "tp1": 102, "tp2": 104, "quantity": 1})
         self._tick(102.5)
-        self.assertEqual(self._pos()["stop"], 98)
+        p = self._pos()
+        self.assertEqual(p["stop"], 101)  # entry + 0.5R，R = |100 - 98| = 2
+        self.assertEqual(json.loads(p["preview_json"])["r_distance"], 2.0)
 
     def test_portfolio_reject_is_logged(self):
         # v2.0.0-p7：模拟盘取消了组合风险上限，即使已有大额持仓（风险约

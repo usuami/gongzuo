@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p7，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p9，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -36,7 +36,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p7"
+VERSION = "2.0.0-p9"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -305,6 +305,11 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
         conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
             record["signal_id"], record["symbol"], record["direction"],
             json.dumps(record, ensure_ascii=False), "opened", None, _now_iso()))
+        # v2.0.0-p9：新开仓把 1R（开仓止损距离）写进 preview；v1 路径的
+        # preview 没有这个键时按 |entry - stop| 补（摆动止损距离即 1R）。
+        if not _f(preview.get("r_distance")):
+            preview = {**preview,
+                       "r_distance": abs(float(preview["entry"]) - float(preview["stop"]))}
         conn.execute("""INSERT INTO paper_positions(
             signal_id,symbol,side,entry,stop,tp1,tp2,quantity,remaining_qty,
             tp1_done,status,opened_at,last_price,preview_json)
@@ -362,6 +367,20 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
             # 阶段 4：记录持仓期间见过的最高/最低价，复盘算最大浮盈/浮亏
             preview_data["seen_high"]=max(_f(preview_data.get("seen_high"), float(pos["entry"])), price)
             preview_data["seen_low"]=min(_f(preview_data.get("seen_low"), float(pos["entry"])), price)
+            # v2.0.0-p9：1R = 开仓止损距离。已存的直接用；缺失时按
+            # atr_stop_mult × atr > |entry - 当前止损| 的顺序补（老仓
+            # 止损从没动过，当前止损就是原始止损），补进 preview 后
+            # 止损再动也不影响 R。
+            entry=float(pos["entry"])
+            r=_f(preview_data.get("r_distance"))
+            if not r or r<=0:
+                atr0=_f(preview_data.get("atr"))
+                if atr0 and atr0>0:
+                    r=atr0*risk_engine.config()["atr_stop_mult"]
+                else:
+                    r=abs(entry-float(pos["stop"]))
+                if r and r>0:
+                    preview_data["r_distance"]=r
             conn.execute("UPDATE paper_positions SET preview_json=? WHERE id=?",
                          (json.dumps(preview_data, ensure_ascii=False), pos["id"]))
             stop=float(pos["stop"]); tp1_done=bool(pos["tp1_done"])
@@ -392,17 +411,34 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
                 actions.append({"signal_id":pos["signal_id"],"action":"TP2_FINAL_CLOSE","exit":pos["tp2"]})
                 continue
             conn.execute("UPDATE paper_positions SET last_price=? WHERE id=?",(price,pos["id"]))
-            # 动态止盈：保本 + ATR 跟踪。旧版本开的仓没有 risk_model，保持原行为
+            # v2.0.0-p9：浮盈保护阶梯，对所有未平模拟仓都跑，不论
+            # tp1_done、不论有没有 risk_model（p7 的缺陷：TP1 之前止
+            # 损完全不动，浮盈没到 TP1 就全吐回去；老仓连 TP1 后的跟
+            # 踪都没有）。TP1 之后已有的 2×ATR 跟踪继续跑，止损取阶
+            # 梯价和跟踪价里更有利的那个；TP1/TP2 价格与触发逻辑不动。
+            new_stop=stop; ladder_r=None
+            if r and r>0:
+                new_stop, ladder_r = risk_engine.ladder_stop(side, entry, stop, price, r)
             atr=_f(preview_data.get("atr"))
+            trail_ran=False
             if tp1_done and preview_data.get("risk_model")=="v2" and atr:
-                new_stop, best = risk_engine.trail_stop(side, float(pos["entry"]), stop,
-                    _f(preview_data.get("best_price"), float(pos["entry"])), price, atr)
+                trail_stop, best = risk_engine.trail_stop(side, entry, stop,
+                    _f(preview_data.get("best_price"), entry), price, atr)
                 preview_data["best_price"]=best
+                trail_ran=True
+                new_stop = max(new_stop, trail_stop) if side=="LONG" else min(new_stop, trail_stop)
+            if new_stop != stop:
                 conn.execute("UPDATE paper_positions SET stop=?,preview_json=? WHERE id=?",
                              (new_stop, json.dumps(preview_data, ensure_ascii=False), pos["id"]))
-                if new_stop != stop:
-                    _paper_event(conn,pos["signal_id"],"STOP_MOVED",{"from":stop,"to":new_stop,"price":price})
-                    actions.append({"signal_id":pos["signal_id"],"action":"STOP_MOVED","stop":new_stop})
+                detail={"from":stop,"to":new_stop,"price":price}
+                if ladder_r is not None:
+                    detail["ladder_r"]=ladder_r
+                _paper_event(conn,pos["signal_id"],"STOP_MOVED",detail)
+                actions.append({"signal_id":pos["signal_id"],"action":"STOP_MOVED","stop":new_stop})
+            elif trail_ran:
+                # 跟踪跑了但止损没动：best_price 仍要落库
+                conn.execute("UPDATE paper_positions SET preview_json=? WHERE id=?",
+                             (json.dumps(preview_data, ensure_ascii=False), pos["id"]))
         conn.commit()
     return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":not trend_errors,"source_error":"; ".join(trend_errors) or None,"checked_at":_now_iso()}
 
@@ -483,9 +519,21 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
         target_leverage=risk_engine.target_leverage(score), enforce_leverage_cap=False)
     if preview.get("ok"):
         preview.update(risk_model="v2", atr=atr, initial_stop=levels["stop"], best_price=entry,
+                       r_distance=levels["stop_distance"],
                        risk_factors=budget["factors"], capped_by_portfolio=budget["capped_by_portfolio"],
                        params=_tunable_params())
     return preview
+
+
+# v2.0.0-p8：/paper 瘦身。看板只用每仓 preview 里的 4 个字段
+# （notional_usdt / leverage / tp1_quantity / tp2_quantity），其余 35 个
+# 字段从不显示；signals 的完整 payload、events 里几 KB 的回测报告明细
+# 也没有任何界面在用（grep 确认：全仓库只有 dashboard.html 读 /paper，
+# 且只用上列字段 + 每仓行字段 + 前 3 条平仓的 symbol/side/realized/fees）。
+# 顶层字段不变；preview 只留 4 个键，signals 去掉 payload，
+# 超过 1KB 的 event 明细只留摘要（keys + 体积），其余小明细原样保留。
+_PAPER_PREVIEW_KEEP = ("notional_usdt", "leverage", "tp1_quantity", "tp2_quantity")
+_PAPER_EVENT_DETAIL_MAX_BYTES = 1024
 
 
 def _paper_snapshot() -> dict[str, Any]:
@@ -497,7 +545,28 @@ def _paper_snapshot() -> dict[str, Any]:
         signal_rows=conn.execute("SELECT * FROM paper_signals ORDER BY created_at DESC LIMIT 50").fetchall()
         events=conn.execute("SELECT * FROM paper_events ORDER BY id DESC LIMIT 100").fetchall()
     def rowdict(r):
-        d=dict(r); d["preview"]=json.loads(d.pop("preview_json")) if "preview_json" in d else None; return d
+        d=dict(r)
+        raw=d.pop("preview_json", None)
+        if raw is None:
+            d["preview"]=None
+            return d
+        try:
+            pv=json.loads(raw)
+        except (ValueError, TypeError):
+            pv={}
+        d["preview"]=({k: pv[k] for k in _PAPER_PREVIEW_KEEP if k in pv}
+                      if isinstance(pv, dict) else pv)
+        return d
+    def slim_detail(raw):
+        try:
+            detail=json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        blob=json.dumps(detail, ensure_ascii=False)
+        if len(blob.encode()) <= _PAPER_EVENT_DETAIL_MAX_BYTES:
+            return detail
+        keys=sorted(detail.keys()) if isinstance(detail, dict) else []
+        return {"truncated": True, "detail_keys": keys, "detail_bytes": len(blob.encode())}
     realized=sum(float(r["realized_pnl"])-float(r["fees_paid"]) for r in all_positions)
     unrealized=0.0
     for r in open_rows:
@@ -506,8 +575,9 @@ def _paper_snapshot() -> dict[str, Any]:
         unrealized += (mark-float(r["entry"])) * float(r["remaining_qty"]) * sign
     return {"exists":True,"mode":"paper","db_path":PAPER_DB_PATH,"has_position":bool(open_rows),
             "open_positions":[rowdict(r) for r in open_rows],"closed_positions":[rowdict(r) for r in closed],
-            "signals":[{**dict(r),"payload":json.loads(r["payload_json"])} for r in signal_rows],
-            "events":[{**dict(r),"detail":json.loads(r["detail_json"])} for r in events],
+            "signals":[{k: v for k, v in dict(r).items() if k != "payload_json"} for r in signal_rows],
+            "events":[{**{k: v for k, v in dict(r).items() if k != "detail_json"},
+                       "detail": slim_detail(r["detail_json"])} for r in events],
             "realized_pnl_usdt":round(realized,8),"unrealized_pnl_usdt":round(unrealized,8),
             "equity_usdt":round(_AI_CAPITAL_USDT+realized+unrealized,8),
             "ai_capital_usdt":_AI_CAPITAL_USDT}
@@ -1173,8 +1243,8 @@ def head_root():
     return Response(status_code=200)
 
 
-@app.get("/health")
-def health() -> dict[str, Any]:
+def _compute_health() -> dict[str, Any]:
+    """现场算 /health。唯一贵的操作是对 Supabase 的 SELECT 1（_paper_db_connected）。"""
     st = _live_trading_status()
     return {"ok": True, "version": VERSION, "mode": "paper_or_live_switchable",
             "signal_engine": {"name": "v2.0-phase1", "gate_enabled": _env_bool("SIGNAL_V2_GATE", True),
@@ -1186,7 +1256,24 @@ def health() -> dict[str, Any]:
                              "running": _LAB["running"], "last_scan": _LAB["last_scan"], "last_error": _LAB["last_error"]},
             "entries_halted": _ENTRIES_HALTED,
             "paper_db_persistent": _db_persistent(), "paper_db_connected": _paper_db_connected(), "paper_db_backend": "postgresql" if DATABASE_URL else "sqlite", "paper_db_path": ("Supabase PostgreSQL" if DATABASE_URL else PAPER_DB_PATH),
-            "checked_at": _now_iso()}
+            "checked_at": _now_iso(), "cached": False, "cache_age_seconds": 0.0}
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    """读接口。60 秒内返回快照，过期现场重算（同款于 /signals、/paper）。"""
+    now = time.time()
+    with _HEALTH_CACHE_LOCK:
+        data = _HEALTH_CACHE["data"]
+        if data is not None and now - _HEALTH_CACHE["at"] < HEALTH_CACHE_TTL_SECONDS:
+            out = dict(data)
+            out["cached"] = True
+            out["cache_age_seconds"] = round(now - _HEALTH_CACHE["at"], 1)
+            return out
+    resp = _compute_health()
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE.update(at=time.time(), data=resp)
+    return resp
 
 
 @app.head("/health")
@@ -1234,9 +1321,13 @@ def market_universe() -> dict[str, Any]:
         return {"ok": False, "primary": "OKX", "count": 0, "symbols": [], "error": str(exc)}
 
 
-@app.get("/signals")
-def signals() -> dict[str, Any]:
-    """实时跑两路检查，返回统一信号列表。默认只读信号，不下单。"""
+def _compute_signals() -> dict[str, Any]:
+    """实时跑两路检查，返回统一信号列表。默认只读信号，不下单。
+
+    v2.0.0-p8：本函数是现场算的完整实现（不是路由）；读接口 /signals() 在它外面包了一层
+    60 秒快照缓存。现场算一次要 6~17 秒（OKX K 线 + Telegram 解析），
+    看板每 60 秒刷一次，等的就是这一项。
+    """
     started = time.time()
     trend = fetch_trend()
     tg = fetch_telegram()
@@ -1283,6 +1374,8 @@ def signals() -> dict[str, Any]:
         "errors": errors,
         "live_trading": live["live_trading"],
         "paper_only": live["paper_only"],
+        "cached": False,
+        "cache_age_seconds": 0.0,
         "rules": {
             "risk_per_trade": f"实盘：本金的 {RISK_PER_TRADE:.0%}；模拟盘高分信号按目标杠杆定仓（见 paper_rules）",
             "max_open_positions": MAX_OPEN_POSITIONS,
@@ -1295,6 +1388,53 @@ def signals() -> dict[str, Any]:
         },
         "elapsed_seconds": round(time.time() - started, 2),
     }
+    return resp
+
+
+# ---------------------------------------------------------------- v2.0.0-p8：读接口快照缓存
+# 只让“看”的变快，不改任何交易行为。/signals 现场算要 6~17 秒，/paper
+# 每次读库拼 130KB+ 的 JSON；看板每 60 秒自动刷一次，等的就是这两项。
+# 策略：第一次现场算并存快照，TTL（60 秒）内直接返回快照；过期重新算。
+# /health 同理：唯一贵的操作是对 Supabase 的 SELECT 1（_paper_db_connected），
+# 线上约 2.2 秒；看板主刷新每 60 秒拉一次 /health，TTL 取 60 秒、最长只信
+# 90 秒。TTL 不能取 30 秒：缓存时间戳在现场算完（约 2.2 秒）才打，主刷新
+# 到达时快照年龄约 58 秒，TTL 30 会每次都重算，等于没缓存；60 秒正好让
+# 主刷新 3 次里命中 2 次，且数据最多旧 60 秒，仍在 90 秒上限内。
+# 快照最长只信 180 秒——TTL 60 秒 < 180 秒，所以过期数据永远不会被返回；
+# 现场重算本身不抛错（fetch_trend/fetch_telegram 内部已把失败写进返回体，
+# _paper_snapshot 失败时 /paper 走原来的 error 返回体）。
+SIGNALS_CACHE_TTL_SECONDS = 60
+SIGNALS_CACHE_MAX_STALE_SECONDS = 180
+PAPER_CACHE_TTL_SECONDS = 60
+PAPER_CACHE_MAX_STALE_SECONDS = 180
+_SIGNALS_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_SIGNALS_CACHE_LOCK = threading.Lock()
+_PAPER_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_PAPER_CACHE_LOCK = threading.Lock()
+HEALTH_CACHE_TTL_SECONDS = 60
+HEALTH_CACHE_MAX_STALE_SECONDS = 90
+_HEALTH_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_HEALTH_CACHE_LOCK = threading.Lock()
+
+
+@app.get("/signals")
+def signals() -> dict[str, Any]:
+    """统一信号列表（读接口）。60 秒内返回快照，过期现场重算。"""
+    now = time.time()
+    with _SIGNALS_CACHE_LOCK:
+        data = _SIGNALS_CACHE["data"]
+        if data is not None and now - _SIGNALS_CACHE["at"] < SIGNALS_CACHE_TTL_SECONDS:
+            out = dict(data)
+            out["cached"] = True
+            out["cache_age_seconds"] = round(now - _SIGNALS_CACHE["at"], 1)
+            # webhook 最近 20 条是便宜的实时数据，刷新它不等快照过期
+            out["webhook"] = {"source": "trend-workbench-direct",
+                              "candidates": list(_WEBHOOK_CANDIDATES),
+                              "count": len(_WEBHOOK_CANDIDATES)}
+            return out
+    resp = _compute_signals()
+    with _SIGNALS_CACHE_LOCK:
+        _SIGNALS_CACHE.update(at=time.time(), data=resp)
     return resp
 
 
@@ -1930,14 +2070,26 @@ def signals_score(symbol: str = "BTCUSDT") -> dict[str, Any]:
 
 @app.get("/paper")
 def paper() -> dict[str, Any]:
-    """v1.8.0 persistent SQLite paper ledger."""
+    """v1.8.0 persistent SQLite paper ledger. v2.0.0-p8：60 秒快照缓存。"""
+    now = time.time()
+    with _PAPER_CACHE_LOCK:
+        data = _PAPER_CACHE["data"]
+        if data is not None and now - _PAPER_CACHE["at"] < PAPER_CACHE_TTL_SECONDS:
+            out = dict(data)
+            out["cached"] = True
+            out["cache_age_seconds"] = round(now - _PAPER_CACHE["at"], 1)
+            return out
     try:
         snap = _paper_snapshot()
         snap["db_persistent"] = _db_persistent()
-        return snap
+        snap["cached"] = False
+        snap["cache_age_seconds"] = 0.0
     except Exception as exc:
         return {"exists": False, "has_position": False, "mode": "paper",
                 "error": str(exc), "note": "模拟账本读取失败，请检查 Persistent Disk"}
+    with _PAPER_CACHE_LOCK:
+        _PAPER_CACHE.update(at=time.time(), data=snap)
+    return snap
 
 
 @app.post("/paper/engine/run")

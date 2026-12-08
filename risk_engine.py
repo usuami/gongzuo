@@ -8,6 +8,8 @@
 组合限制   全部持仓风险 / 同方向风险 / 组合名义价值 / 当日亏损 / 总回撤
 ATR 止损   止损距离 = max(ATR × 倍数, 价格 × 最小距离)，超过最大距离则拒绝
 动态止盈   TP1 = 1R 平半仓 → 止损移到保本 → 余仓按 ATR 跟踪；TP2 按评分取 2R~3R
+浮盈保护   v2.0.0-p9 阶梯：浮盈到 0.5R 止损移到保本，浮盈到 1R 锁定 +0.5R，
+           之后与 TP1 后的 ATR 跟踪取更有利者；TP1 之前也跑，不依赖 tp1_done。
 """
 from __future__ import annotations
 
@@ -115,6 +117,37 @@ def trail_stop(side: str, entry: float, stop: float, best: float, price: float,
         return max(stop, entry * (1 + cost) / (1 - cost), best - k * atr), best
     best = min(best, price)
     return min(stop, entry * (1 - cost) / (1 + cost), best + k * atr), best
+
+
+def ladder_stop(side: str, entry: float, stop: float, price: float,
+                r: float) -> tuple[float, Optional[float]]:
+    """v2.0.0-p9 浮盈保护阶梯。返回 (阶梯止损价, 触发档位或 None)。
+
+    f = 浮盈 / 1R（R 为开仓止损距离）。f >= 0.5 → 保本（含成本）；
+    f >= 1.0 → 锁定 +0.5R（不低于保本价）。止损只朝有利方向移动；
+    不到 0.5R 返回原止损。TP1 之前也跑，不依赖 tp1_done / risk_model，
+    所以 v1.9.5 时开的老仓（没有 risk_model）同样受保护。
+    阈值带 1e-9 容差：tp1-entry 的浮点结果可能比存的 R 小约 1e-15，
+    不加容差会在恰好 1R 处掉进 0.5 档（v1.9.3 修 RR 的同类问题）。
+    """
+    if not r or not math.isfinite(r) or r <= 0 or entry <= 0:
+        return stop, None
+    cost = cost_rate()
+    if side == "LONG":
+        f = (price - entry) / r
+        be = entry * (1 + cost) / (1 - cost)
+        if f >= 1.0 - 1e-9:
+            return max(stop, be, entry + 0.5 * r), 1.0
+        if f >= 0.5 - 1e-9:
+            return max(stop, be), 0.5
+        return stop, None
+    f = (entry - price) / r
+    be = entry * (1 - cost) / (1 + cost)
+    if f >= 1.0 - 1e-9:
+        return min(stop, be, entry - 0.5 * r), 1.0
+    if f >= 0.5 - 1e-9:
+        return min(stop, be), 0.5
+    return stop, None
 
 
 # ---------------------------------------------------------------- 账户状态
