@@ -77,6 +77,8 @@ class V192Tests(unittest.TestCase):
         # v1.9.3 removed the 12% portfolio cap. Five 4%-risk positions may
         # now open together (max simultaneous risk 20%); only the 5-position
         # ceiling still blocks a 6th symbol.
+        # v2.0.0-p7：模拟盘连 5 仓上限也取消了（实盘仍是 5 仓），第 6 个
+        # 不同币种的模拟仓也能开；同币重复仍由 _paper_open_from_webhook 拦。
         import tempfile
         old_path=main.PAPER_DB_PATH
         old_capital=main._AI_CAPITAL_USDT
@@ -90,9 +92,7 @@ class V192Tests(unittest.TestCase):
                     self.assertTrue(main._paper_open_from_webhook(rec,pv)["opened"], sym)
                 rec={"signal_id":"portfolio-6","symbol":"ADAUSDT","direction":"LONG"}
                 pv={"entry":100,"stop":98,"tp1":102,"tp2":104,"quantity":0.1,"risk_usdt":0.4,"equity_usdt":10}
-                result=main._paper_open_from_webhook(rec,pv)
-                self.assertFalse(result["opened"])
-                self.assertIn("已达上限",result["reason"])
+                self.assertTrue(main._paper_open_from_webhook(rec,pv)["opened"])
         finally:
             main.PAPER_DB_PATH=old_path
             main._AI_CAPITAL_USDT=old_capital

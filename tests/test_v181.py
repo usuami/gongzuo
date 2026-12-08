@@ -7,7 +7,8 @@ class V181Tests(unittest.TestCase):
         self.assertAlmostEqual(main.RISK_PER_TRADE, 0.04)
         self.assertEqual(main.MAX_LEVERAGE, 20)
         self.assertEqual(main.MAX_OPEN_POSITIONS, 5)
-        self.assertEqual(main.PAPER_MAX_OPEN_POSITIONS, 5)
+        # v2.0.0-p7：PAPER_MAX_OPEN_POSITIONS 已删除——模拟盘不设仓位上限，
+        # 5 仓只是实盘上限（MAX_OPEN_POSITIONS）。
 
     def test_symbol_normalization(self):
         self.assertEqual(market_router.normalize_symbol('BTC-USDT-SWAP'), 'BTCUSDT')

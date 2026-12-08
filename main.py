@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.5）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p7，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.parse
 import uuid
@@ -24,8 +25,18 @@ from typing import Any, Optional
 
 import requests
 import market_router
+import signal_engine
+import signal_scanner
+import risk_engine
+import backtest_v2
+import review_engine
+import strategies
+import strategy_backtest
+import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+VERSION = "2.0.0-p7"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -80,13 +91,22 @@ try:
         _LIVE_ENABLED = _saved_live
 except (OSError, ValueError):
     pass
+# 阶段 6：一键停止新开仓。同时写设置文件和数据库（Render 免费实例的文件重启会丢，数据库是准的）
+_ENTRIES_HALTED = False
+try:
+    _saved_halt = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8")).get("entries_halted")
+    if isinstance(_saved_halt, bool):
+        _ENTRIES_HALTED = _saved_halt
+except (OSError, ValueError):
+    pass
 
 
 def _save_settings() -> bool:
     try:
         AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         AI_SETTINGS_PATH.write_text(json.dumps({"ai_capital_usdt": _AI_CAPITAL_USDT,
-                                                "live_enabled": _LIVE_ENABLED}), encoding="utf-8")
+                                                "live_enabled": _LIVE_ENABLED,
+                                                "entries_halted": _ENTRIES_HALTED}), encoding="utf-8")
         return True
     except OSError:
         return False
@@ -133,7 +153,7 @@ MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
 MIN_NOTIONAL_USDT = 5.0  # 不在上表里的币的默认最小名义价值
 MAX_LEVERAGE = 20  # 用户确认的最高杠杆上限；实际杠杆按风险和保证金动态计算
 RISK_PER_TRADE = 0.04  # 单笔风险预算 = 可用策略本金的 4%
-MAX_OPEN_POSITIONS = 5  # 模拟与实盘的最大同时持仓数
+MAX_OPEN_POSITIONS = 5  # 实盘的最大同时持仓数；模拟盘 v2.0.0-p7 起不设上限
 # 本进程内实盘仓缓存；真正持仓以 OKX 账户为准，每次开仓前重新读取 OKX。
 _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 
@@ -162,7 +182,9 @@ _WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 # SQLite remains available for local development/tests and legacy deployments.
 PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/tmp/paper-trading.sqlite3")
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-PAPER_MAX_OPEN_POSITIONS = MAX_OPEN_POSITIONS
+# v2.0.0-p7：模拟盘不设同时持仓数上限（实盘上限见 MAX_OPEN_POSITIONS）。
+# 模拟账本的“读风险→开仓”和引擎周期互斥，防止并发信号一起突破组合限制
+_PAPER_LOCK = threading.RLock()
 
 
 class _PostgresCompat:
@@ -249,6 +271,10 @@ def _paper_init() -> None:
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
                 detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        # 阶段 5：策略状态表（新表，不动旧表；SQLite / PostgreSQL 通用）。strategy='__halt__' 行存一键停止开仓标志
+        conn.execute("""CREATE TABLE IF NOT EXISTS strategy_state (
+            strategy TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT,
+            updated_at TEXT NOT NULL, approved_at TEXT, approved_note TEXT)""")
         conn.commit()
 
 
@@ -266,8 +292,10 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
             return {"opened": False, "reason": "signal_id 已存在，持久化去重"}
         existing = conn.execute("SELECT symbol FROM paper_positions WHERE status='OPEN'").fetchall()
         same = next((r["symbol"] for r in existing if r["symbol"] == record["symbol"]), None)
-        if same or len(existing) >= PAPER_MAX_OPEN_POSITIONS:
-            reason = ("该币已有模拟仓：" + same) if same else f"模拟仓已达上限 {PAPER_MAX_OPEN_POSITIONS} 个"
+        # v2.0.0-p7：模拟盘不限制同时持仓数，只禁同币重复开仓（防同一币种
+        # 被两个信号重复建仓）；实盘的 5 仓上限在 execute_live_order 里另行检查。
+        if same:
+            reason = "该币已有模拟仓：" + same
             conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
                 record["signal_id"], record["symbol"], record["direction"],
                 json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
@@ -304,38 +332,56 @@ def _paper_close_piece(conn: sqlite3.Connection, pos: sqlite3.Row,
 
 
 def _paper_engine_cycle() -> dict[str, Any]:
-    """Close-based simulated position manager. It never calls Binance order APIs."""
+    """Simulated position manager. It never calls exchange order APIs."""
+    with _PAPER_LOCK:
+        return _paper_engine_cycle_locked()
+
+
+def _paper_engine_cycle_locked() -> dict[str, Any]:
     _paper_init()
     prices = {}; actions=[]; trend_errors=[]
     with _paper_connect() as conn:
         rows=conn.execute("SELECT * FROM paper_positions WHERE status='OPEN'").fetchall()
-        for pos in rows:
+        tickers = {}
+        if rows:
             try:
-                price=float(market_router.routed_candles(pos["symbol"],"1h",30)[-1]["close"])
-                prices[pos["symbol"]]=price
+                # 阶段 2：用最新成交价（原来用上一根 1h 收盘价，止损最多晚一小时）
+                tickers = market_router.get_tickers(force=True)
             except Exception as exc:
-                trend_errors.append(f"{pos['symbol']}: {exc}"); price=None
-            if not price or not math.isfinite(float(price)) or float(price)<=0:
+                trend_errors.append(f"tickers: {exc}")
+        for pos in rows:
+            price = _f((tickers.get(pos["symbol"]) or {}).get("last"))
+            if not price or not math.isfinite(price) or price<=0:
                 actions.append({"signal_id":pos["signal_id"],"action":"skipped_no_price"}); continue
-            price=float(price); side=pos["side"]
-            stop_hit = price <= pos["stop"] if side=="LONG" else price >= pos["stop"]
+            prices[pos["symbol"]]=price
+            side=pos["side"]
+            try:
+                preview_data=json.loads(pos["preview_json"] or "{}")
+            except (ValueError, TypeError):
+                preview_data={}
+            # 阶段 4：记录持仓期间见过的最高/最低价，复盘算最大浮盈/浮亏
+            preview_data["seen_high"]=max(_f(preview_data.get("seen_high"), float(pos["entry"])), price)
+            preview_data["seen_low"]=min(_f(preview_data.get("seen_low"), float(pos["entry"])), price)
+            conn.execute("UPDATE paper_positions SET preview_json=? WHERE id=?",
+                         (json.dumps(preview_data, ensure_ascii=False), pos["id"]))
+            stop=float(pos["stop"]); tp1_done=bool(pos["tp1_done"])
+            stop_hit = price <= stop if side=="LONG" else price >= stop
             tp1_hit = price >= pos["tp1"] if side=="LONG" else price <= pos["tp1"]
             tp2_hit = price >= pos["tp2"] if side=="LONG" else price <= pos["tp2"]
             if stop_hit:
-                qty=float(pos["remaining_qty"])
-                _paper_close_piece(conn,pos,qty,float(pos["stop"]),"STOP_LOSS")
+                # 价格已越过止损时按实际看到的更差价格成交，不假设能成交在止损价
+                fill = min(stop, price) if side=="LONG" else max(stop, price)
+                name = "TRAILING_STOP" if tp1_done and preview_data.get("risk_model")=="v2" else "STOP_LOSS"
+                _paper_close_piece(conn,pos,float(pos["remaining_qty"]),fill,name)
                 conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
-                actions.append({"signal_id":pos["signal_id"],"action":"STOP_LOSS","exit":pos["stop"]})
+                actions.append({"signal_id":pos["signal_id"],"action":name,"exit":fill})
                 continue
-            if tp1_hit and not pos["tp1_done"]:
-                try:
-                    preview_data=json.loads(pos["preview_json"] or "{}")
-                    tp1_base_qty=float(preview_data.get("tp1_quantity") or (float(pos["quantity"])/2.0))
-                except (ValueError, TypeError):
-                    tp1_base_qty=float(pos["quantity"])/2.0
+            if tp1_hit and not tp1_done:
+                tp1_base_qty=_f(preview_data.get("tp1_quantity")) or float(pos["quantity"])/2.0
                 qty=min(float(pos["remaining_qty"]),tp1_base_qty)
                 _paper_close_piece(conn,pos,qty,float(pos["tp1"]),"TP1_HALF_CLOSE")
                 conn.execute("UPDATE paper_positions SET tp1_done=1 WHERE id=?",(pos["id"],))
+                tp1_done=True
                 actions.append({"signal_id":pos["signal_id"],"action":"TP1_HALF_CLOSE","exit":pos["tp1"]})
             # Re-read after TP1 to obtain remaining quantity.
             current=conn.execute("SELECT * FROM paper_positions WHERE id=?",(pos["id"],)).fetchone()
@@ -344,10 +390,102 @@ def _paper_engine_cycle() -> dict[str, Any]:
                 _paper_close_piece(conn,current,qty,float(pos["tp2"]),"TP2_FINAL_CLOSE")
                 conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
                 actions.append({"signal_id":pos["signal_id"],"action":"TP2_FINAL_CLOSE","exit":pos["tp2"]})
-            else:
-                conn.execute("UPDATE paper_positions SET last_price=? WHERE id=?",(price,pos["id"]))
+                continue
+            conn.execute("UPDATE paper_positions SET last_price=? WHERE id=?",(price,pos["id"]))
+            # 动态止盈：保本 + ATR 跟踪。旧版本开的仓没有 risk_model，保持原行为
+            atr=_f(preview_data.get("atr"))
+            if tp1_done and preview_data.get("risk_model")=="v2" and atr:
+                new_stop, best = risk_engine.trail_stop(side, float(pos["entry"]), stop,
+                    _f(preview_data.get("best_price"), float(pos["entry"])), price, atr)
+                preview_data["best_price"]=best
+                conn.execute("UPDATE paper_positions SET stop=?,preview_json=? WHERE id=?",
+                             (new_stop, json.dumps(preview_data, ensure_ascii=False), pos["id"]))
+                if new_stop != stop:
+                    _paper_event(conn,pos["signal_id"],"STOP_MOVED",{"from":stop,"to":new_stop,"price":price})
+                    actions.append({"signal_id":pos["signal_id"],"action":"STOP_MOVED","stop":new_stop})
         conn.commit()
     return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":not trend_errors,"source_error":"; ".join(trend_errors) or None,"checked_at":_now_iso()}
+
+
+def _tunable_params() -> dict[str, float]:
+    c = risk_engine.config()
+    return {"SIGNAL_MIN_SCORE": signal_engine.min_score(), "ATR_STOP_MULT": c["atr_stop_mult"],
+            "TRAIL_ATR_MULT": c["trail_atr_mult"]}
+
+
+def _review_report() -> dict[str, Any]:
+    _paper_init()
+    with _paper_connect() as conn:
+        rows = conn.execute("""SELECT p.*, s.payload_json FROM paper_positions p
+            LEFT JOIN paper_signals s ON s.signal_id=p.signal_id
+            WHERE p.status='CLOSED' ORDER BY p.id DESC LIMIT 500""").fetchall()
+        rejected = conn.execute("""SELECT event,detail_json FROM paper_events
+            WHERE event IN ('SIGNAL_GATE_REJECTED','RISK_REJECTED') ORDER BY id DESC LIMIT 500""").fetchall()
+    trades, skipped = [], 0
+    for r in rows:
+        try:
+            rec = review_engine.trade_record(dict(r), json.loads(r["preview_json"] or "{}"),
+                                             json.loads(r["payload_json"] or "{}"))
+        except (ValueError, TypeError, KeyError):
+            rec = None
+        if rec:
+            trades.append(rec)
+        else:
+            skipped += 1
+    counts: dict[str, int] = {}
+    for r in rejected:
+        reason = str(json.loads(r["detail_json"]).get("reason") or "未知")
+        key = re.sub(r"[-+]?\d+(\.\d+)?%?", "N", reason)[:60]  # 去掉具体数字便于归类
+        counts[key] = counts.get(key, 0) + 1
+    top = dict(sorted(counts.items(), key=lambda x: -x[1])[:8])
+    return {**review_engine.review(trades, _tunable_params(), top), "skipped_records": skipped}
+
+
+def _risk_state() -> dict[str, Any]:
+    _paper_init()
+    with _paper_connect() as conn:
+        positions=[dict(r) for r in conn.execute("SELECT * FROM paper_positions").fetchall()]
+        day=_now_iso()[:10]
+        events=[{"event":r["event"],"created_at":r["created_at"],"detail":json.loads(r["detail_json"])}
+                for r in conn.execute("SELECT event,detail_json,created_at FROM paper_events WHERE created_at>=?",(day,)).fetchall()]
+    return risk_engine.account_state(_AI_CAPITAL_USDT, positions, events)
+
+
+def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity: Optional[float],
+                     score_result: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """阶段 2 模拟仓方案：ATR 价位 + 动态仓位 + 组合限制。调用方须持有 _PAPER_LOCK。
+    仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p7 起模拟盘
+    不设仓位/杠杆上限：risk_budget 用 unlimited=True，高分信号按目标杠杆
+    （≥80 分 20x、70~80 分 10x）直接定名义价值，低于 70 分走风险预算 sizing。"""
+    score_result = score_result or {}
+    score = score_result.get("score")
+    atr = (score_result.get("indicators") or {}).get("atr")
+    if not atr:  # SIGNAL_V2_GATE 关闭时自己算
+        try:
+            atr = signal_engine.atr(market_router.cached_candles(symbol, "1h", 100), 14)
+        except Exception as exc:
+            return {"ok": False, "reason": f"ATR 行情不可用，保守不开单：{exc}"}
+    levels = risk_engine.atr_levels(direction, entry, atr, score)
+    if not levels["ok"]:
+        return levels
+    state = _risk_state()
+    if requested_equity and requested_equity > 0:
+        state["equity"] = min(state["equity"], requested_equity)
+    budget = risk_engine.risk_budget(state, direction, score, atr / entry * 100,
+                                     RISK_PER_TRADE, MAX_LEVERAGE, unlimited=True)
+    if not budget["ok"]:
+        return budget
+    preview = _build_order_preview(
+        {"symbol": symbol, "side": direction, "entry": entry, "stop": levels["stop"],
+         "tp1": levels["tp1"], "tp2": levels["tp2"], "equity_usdt": budget["equity"]},
+        risk_usdt=budget["risk_usdt"], cost_rate=risk_engine.cost_rate(),
+        max_notional=budget["max_notional"],
+        target_leverage=risk_engine.target_leverage(score), enforce_leverage_cap=False)
+    if preview.get("ok"):
+        preview.update(risk_model="v2", atr=atr, initial_stop=levels["stop"], best_price=entry,
+                       risk_factors=budget["factors"], capped_by_portfolio=budget["capped_by_portfolio"],
+                       params=_tunable_params())
+    return preview
 
 
 def _paper_snapshot() -> dict[str, Any]:
@@ -400,7 +538,7 @@ def _live_trading_status() -> dict[str, Any]:
     本服务不实现提现。
     """
     requested = _LIVE_ENABLED
-    dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    dry_run = _dry_run_enabled()  # 阶段 6：未设置 DRY_RUN 时按 true 处理（默认只演练），与文档一致
     k, sec, pw = _okx_creds()
     base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
             "okx_demo": _env_bool("OKX_DEMO", False), "live_trading_hard_locked": False}
@@ -422,8 +560,16 @@ def _round_down_qty(qty: float, step: float) -> float:
     return math.floor(qty / step) * step
 
 
-def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
-    """按 OKX USDT 线性永续合约规则计算纸面仓位；quantity 统一为基础币数量。"""
+def _build_order_preview(payload: dict[str, Any], *, risk_usdt: Optional[float] = None,
+                         cost_rate: float = 0.0, max_notional: Optional[float] = None,
+                         target_leverage: Optional[float] = None,
+                         enforce_leverage_cap: bool = True) -> dict[str, Any]:
+    """按 OKX USDT 线性永续合约规则计算纸面仓位；quantity 统一为基础币数量。
+
+    默认（实盘与演练入口）：按风险预算算名义价值，所需杠杆超过 MAX_LEVERAGE
+    （20x）时拒绝。target_leverage 给定且 enforce_leverage_cap=False 时
+    （仅模拟盘 v2.0.0-p7）：名义价值直接 = 目标杠杆 × 权益，单笔风险 =
+    名义价值 × 止损距离，不再按风险预算反推、也不做杠杆上限拒绝。"""
     symbol = market_router.normalize_symbol(payload.get("symbol"))
     try:
         rules = market_router.instrument_size_rules(symbol)
@@ -447,18 +593,30 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     rr = abs(tp2-entry)/abs(entry-stop)
     if rr < 2.0 - 1e-9: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"盈亏比 {rr:.2f} < 1:2"}
     risk = equity * RISK_PER_TRADE
-    nominal = risk/stop_frac if stop_frac else 0.0
+    if risk_usdt is not None:  # 阶段 2：只允许比 4% 更小
+        risk = min(risk, risk_usdt)
+    # 阶段 2：把往返手续费+滑点算进单笔亏损，打到止损时总亏损不超过预算
+    loss_frac = stop_frac + cost_rate * (entry + stop) / entry
+    if target_leverage is not None:
+        # v2.0.0-p7 模拟盘：看准了直接按目标杠杆定名义价值；风险是算出来的结果
+        nominal = target_leverage * equity
+    else:
+        nominal = risk/loss_frac if stop_frac else 0.0
+    if max_notional is not None:
+        nominal = min(nominal, max_notional)
+    if target_leverage is not None:
+        risk = nominal * loss_frac
     ctval, lot, minsz = rules["ctVal"], rules["lotSz"], rules["minSz"]
     if rules["ctValCcy"] not in (rules.get("baseCcy"), symbol[:-4], "", "USDT"):
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"合约面值币种 {rules['ctValCcy']} 与基础币 {rules.get('baseCcy')} 不一致，拒绝错误估算"}
     contract_value_usdt = ctval * entry
     contracts = math.floor((nominal / contract_value_usdt) / lot + 1e-10) * lot if contract_value_usdt > 0 else 0
     if contracts < minsz:
-        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"按 {RISK_PER_TRADE:.0%} 风险计算合约张数 {contracts:g} 低于 OKX 最小张数 {minsz:g}"}
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"按 {risk / equity:.2%} 风险计算合约张数 {contracts:g} 低于 OKX 最小张数 {minsz:g}"}
     qty = contracts * ctval
     notional = qty * entry
     leverage_needed = notional / equity
-    if leverage_needed > MAX_LEVERAGE:
+    if enforce_leverage_cap and leverage_needed > MAX_LEVERAGE:
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"所需杠杆 {leverage_needed:.2f}x 超过上限 {MAX_LEVERAGE}x"}
     tp1_contracts = math.floor((contracts/2)/lot)*lot
     if tp1_contracts < minsz:
@@ -514,6 +672,16 @@ def _okx_err(resp: dict[str, Any]) -> str:
     return f"{resp.get('code')}: {resp.get('msg')}"
 
 
+def _okx_perm_problem(cfg_row: dict[str, Any]) -> Optional[str]:
+    """阶段 6：API Key 不允许带提现权限。读不到权限字段时无法确认，同样拒绝。"""
+    perm = str((cfg_row or {}).get("perm") or "").lower()
+    if not perm:
+        return "无法确认 OKX API Key 的权限（账户配置里没有 perm 字段），按安全原则拒绝实盘"
+    if "withdraw" in perm:
+        return "该 OKX API Key 带有提现权限，拒绝实盘；请新建只有“读取 + 交易”权限的 Key 并替换"
+    return None
+
+
 def _fmt_px(px: float, tick: float) -> str:
     tick = tick if tick > 0 else 1e-8
     dec = max(0, -int(math.floor(math.log10(tick) + 1e-9))) if tick < 1 else 0
@@ -545,6 +713,9 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
         cfg = _okx_call("GET", "/api/v5/account/config")
         if cfg.get("code") != "0" or not cfg.get("data"):
             return fail("读取 OKX 账户配置失败：" + _okx_err(cfg))
+        perm_problem = _okx_perm_problem(cfg["data"][0])
+        if perm_problem:
+            return fail(perm_problem)
         ls_mode = cfg["data"][0].get("posMode") == "long_short_mode"
         pos = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
         if pos.get("code") != "0":
@@ -941,15 +1112,13 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.9.5")
+app = FastAPI(title="NEXUS QUANT", version=VERSION)
 
 
 # ---------------------------------------------------------------- v1.8.3 修复
 # 1) 内置模拟仓引擎：服务自己每 N 秒跑一次 _paper_engine_cycle()，
 #    不再依赖外部 Worker / PAPER_ENGINE_TOKEN。PAPER_ENGINE_AUTORUN=false 可关闭。
 # 2) 恢复 GET /（看板）、/health、/settings（v1.8.2 误删，dashboard.html 仍在调用）。
-import threading
-
 _ENGINE_STATE: dict[str, Any] = {"running": False, "last_run": None, "last_ok": None,
                                  "last_error": None, "last_actions": []}
 
@@ -1007,9 +1176,15 @@ def head_root():
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
-    return {"ok": True, "version": "1.9.5", "mode": "paper_or_live_switchable",
+    return {"ok": True, "version": VERSION, "mode": "paper_or_live_switchable",
+            "signal_engine": {"name": "v2.0-phase1", "gate_enabled": _env_bool("SIGNAL_V2_GATE", True),
+                              "min_score": signal_engine.min_score()},
+            "risk_engine": {"name": "v2.0-phase2", "enabled": risk_engine.enabled(), "applies_to": "paper"},
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
+            "strategy_lab": {"name": "v2.0-phase5", "enabled": _env_bool("STRATEGY_LAB", True),
+                             "running": _LAB["running"], "last_scan": _LAB["last_scan"], "last_error": _LAB["last_error"]},
+            "entries_halted": _ENTRIES_HALTED,
             "paper_db_persistent": _db_persistent(), "paper_db_connected": _paper_db_connected(), "paper_db_backend": "postgresql" if DATABASE_URL else "sqlite", "paper_db_path": ("Supabase PostgreSQL" if DATABASE_URL else PAPER_DB_PATH),
             "checked_at": _now_iso()}
 
@@ -1109,16 +1284,648 @@ def signals() -> dict[str, Any]:
         "live_trading": live["live_trading"],
         "paper_only": live["paper_only"],
         "rules": {
-            "risk_per_trade": f"本金的 {RISK_PER_TRADE:.0%}",
+            "risk_per_trade": f"实盘：本金的 {RISK_PER_TRADE:.0%}；模拟盘高分信号按目标杠杆定仓（见 paper_rules）",
             "max_open_positions": MAX_OPEN_POSITIONS,
             "max_leverage": MAX_LEVERAGE,
-            "trend": f"OKX 在线 USDT 线性永续动态币池；1h/4h 同向，摆动止损，RR >= 1:2，风险 {RISK_PER_TRADE:.0%}，杠杆 <= {MAX_LEVERAGE}x；做多要求 BTC 配合",
+            "trend": f"OKX 在线 USDT 线性永续动态币池；1h/4h 同向，摆动止损，RR >= 1:2；做多要求 BTC 配合",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
+            "paper_rules": "模拟盘不限制同时持仓数和杠杆（同币不重复）；评分 >=80 目标 20x、70~80 目标 10x、低于 70 按风险预算算仓；单笔风险 = 目标杠杆 × 止损距离",
+            "live_rules": f"实盘：最多 {MAX_OPEN_POSITIONS} 个持仓，杠杆上限 {MAX_LEVERAGE}x，单笔风险本金 {RISK_PER_TRADE:.0%}，同币不重复",
         },
         "elapsed_seconds": round(time.time() - started, 2),
     }
     return resp
+
+
+def _log_risk_reject(signal_id: str, symbol: str, direction: str, reason: Optional[str]) -> None:
+    try:
+        with _paper_connect() as conn:
+            _paper_event(conn, signal_id, "RISK_REJECTED",
+                         {"symbol": symbol, "direction": direction, "reason": reason})
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _log_gate_reject(signal_id: str, symbol: str, direction: str, gate: dict[str, Any]) -> None:
+    """v2 门槛拒绝也留痕（paper_events，无需改表），供阶段 4 复盘使用。写失败不影响响应。"""
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, signal_id, "SIGNAL_GATE_REJECTED", json.loads(json.dumps(
+                {"symbol": symbol, "direction": direction, "reason": gate.get("reason"),
+                 "score": gate.get("score"), "liquidity": gate.get("liquidity")}, default=str)))
+            conn.commit()
+    except Exception:
+        pass
+
+
+@app.get("/risk")
+def risk_status() -> dict[str, Any]:
+    """阶段 2：模拟盘当前风险占用与限制（只读）。"""
+    try:
+        return {"ok": True, "enabled": risk_engine.enabled(), "applies_to": "paper",
+                "state": _risk_state(), "limits": risk_engine.config()}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+_BACKTEST: dict[str, Any] = {"running": False, "progress": None, "error": None}
+_BACKTEST_LOCK = threading.Lock()
+
+
+def _backtest_job(symbols: list[str], days: int, capital: float) -> None:
+    try:
+        report = backtest_v2.run_live(symbols, days, capital,
+                                      progress=lambda m: _BACKTEST.update(progress=m))
+        if not report.get("ok"):
+            _BACKTEST["error"] = report.get("reason")
+            return
+        _BACKTEST["report"] = report
+        _paper_init()
+        with _paper_connect() as conn:  # 存进现有事件表，重启后还在，不改表结构
+            _paper_event(conn, None, "BACKTEST_REPORT", report)
+            conn.commit()
+    except Exception as exc:
+        _BACKTEST["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        _BACKTEST.update(running=False, progress=None)
+
+
+@app.post("/backtest/run")
+def backtest_run(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """阶段 3：后台跑回测（需管理令牌，同时只跑一个）。不下单、不改任何参数。"""
+    token = _admin_token()
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    try:
+        raw = (payload or {}).get("symbols") or backtest_v2.DEFAULT_SYMBOLS
+        if not isinstance(raw, list):
+            raise ValueError
+        symbols = list(dict.fromkeys(market_router.normalize_symbol(x) for x in raw))
+        days = int((payload or {}).get("days") or 180)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "symbols 须为数组，days 须为整数"})
+    if not 1 <= len(symbols) <= 5 or not 60 <= days <= 365:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "最多 5 个币，天数 60~365（512MB 实例限制）"})
+    with _BACKTEST_LOCK:
+        if _BACKTEST["running"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "已有回测在运行"})
+        _BACKTEST.update(running=True, progress="排队", error=None)
+    threading.Thread(target=_backtest_job, args=(symbols, days, _AI_CAPITAL_USDT),
+                     name="backtest", daemon=True).start()
+    return {"ok": True, "started": True, "symbols": symbols, "days": days, "capital_usdt": _AI_CAPITAL_USDT}
+
+
+@app.get("/backtest/report")
+def backtest_report() -> dict[str, Any]:
+    report = _BACKTEST.get("report")
+    if report is None:
+        try:
+            _paper_init()
+            with _paper_connect() as conn:
+                row = conn.execute("SELECT detail_json FROM paper_events WHERE event='BACKTEST_REPORT' ORDER BY id DESC LIMIT 1").fetchone()
+            report = json.loads(row["detail_json"]) if row else None
+        except Exception:
+            report = None
+    return {"running": _BACKTEST["running"], "progress": _BACKTEST["progress"],
+            "error": _BACKTEST["error"], "report": report}
+
+
+@app.get("/review")
+def review_status() -> dict[str, Any]:
+    """阶段 4：模拟盘复盘（只读），附上次参数对照结果。"""
+    try:
+        return {**_review_report(), "validation": _BACKTEST.get("validation"),
+                "validating": _BACKTEST["running"], "validation_error": _BACKTEST.get("validation_error")}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _validate_job(param: str, suggested: float, capital: float) -> None:
+    try:
+        res = backtest_v2.validate_live(backtest_v2.DEFAULT_SYMBOLS, 180, capital, param, suggested,
+                                        progress=lambda m: _BACKTEST.update(progress=m))
+        if not res.get("ok"):
+            _BACKTEST["validation_error"] = res.get("reason")
+            return
+        _BACKTEST["validation"] = res
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, None, "PARAM_VALIDATION", res)
+            conn.commit()
+    except Exception as exc:
+        _BACKTEST["validation_error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        _BACKTEST.update(running=False, progress=None)
+
+
+@app.post("/review/validate")
+def review_validate(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """对一条参数建议做 180 天回测对照（需管理令牌）。只出结果，不改参数。"""
+    token = _admin_token()
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    param = (payload or {}).get("param")
+    value = _f((payload or {}).get("suggested"))
+    bounds = review_engine.TUNABLE.get(param) if isinstance(param, str) else None
+    if not bounds or value is None or not bounds[0] <= value <= bounds[1]:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "参数名或数值超出允许范围"})
+    with _BACKTEST_LOCK:
+        if _BACKTEST["running"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "已有回测在运行"})
+        _BACKTEST.update(running=True, progress="排队", validation_error=None, validation=None)
+    threading.Thread(target=_validate_job, args=(param, value, _AI_CAPITAL_USDT),
+                     name="validate", daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+# ================================================================ 阶段 5/6：策略竞争 · 自动淘汰 · 晋级 · 实盘安全
+# 只有 _lab_open / _emergency_close_paper 会写模拟账本；只有 _emergency_close_live 会碰 OKX（且只平仓、不开仓）。
+_LAB: dict[str, Any] = {"running": False, "last_bar": None, "last_scan": None, "last_result": None,
+                        "last_error": None, "backtest_report": None}
+_STATE_FIELDS = ("status", "reason", "updated_at", "approved_at", "approved_note")
+
+
+def _admin_denied(x_admin_token: Optional[str]):
+    token = _admin_token()
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    return None
+
+
+def _lab_slippage() -> float:
+    return risk_engine.config()["slippage_per_side"]
+
+
+def _strategy_trades() -> dict[str, list[dict[str, Any]]]:
+    """已平仓的模拟仓按策略归类（只含模拟盘；没有风险预算记录的老仓不计）。"""
+    _paper_init()
+    with _paper_connect() as conn:
+        rows = conn.execute("""SELECT p.*, s.payload_json FROM paper_positions p
+            LEFT JOIN paper_signals s ON s.signal_id=p.signal_id
+            WHERE p.status='CLOSED' ORDER BY p.id DESC LIMIT 2000""").fetchall()
+    out: dict[str, list[dict[str, Any]]] = {n: [] for n in strategy_lab.ALL}
+    for r in rows:
+        try:
+            rec = review_engine.trade_record(dict(r), json.loads(r["preview_json"] or "{}"),
+                                             json.loads(r["payload_json"] or "{}"))
+        except (ValueError, TypeError, KeyError):
+            rec = None
+        if rec:
+            out.setdefault(rec["strategy"], []).append(rec)
+    return out
+
+
+def _strategy_states() -> dict[str, dict[str, Any]]:
+    _paper_init()
+    with _paper_connect() as conn:
+        rows = conn.execute("SELECT * FROM strategy_state").fetchall()
+    st = {n: {k: None for k in _STATE_FIELDS} | {"status": strategy_lab.ACTIVE} for n in strategy_lab.ALL}
+    for r in rows:
+        if r["strategy"] in st:
+            st[r["strategy"]] = {k: r[k] for k in _STATE_FIELDS}
+    return st
+
+
+def _set_strategy_state(name: str, status: str, reason: Optional[str] = None,
+                        note: Optional[str] = None, event: str = "STRATEGY_STATE") -> None:
+    _paper_init()
+    now = _now_iso()
+    approved_at = now if status == strategy_lab.CANDIDATE else None
+    with _paper_connect() as conn:
+        if conn.execute("SELECT 1 FROM strategy_state WHERE strategy=?", (name,)).fetchone():
+            conn.execute("UPDATE strategy_state SET status=?,reason=?,updated_at=?,approved_at=?,approved_note=? WHERE strategy=?",
+                         (status, reason, now, approved_at, note if approved_at else None, name))
+        else:
+            conn.execute("INSERT INTO strategy_state(strategy,status,reason,updated_at,approved_at,approved_note) VALUES(?,?,?,?,?,?)",
+                         (name, status, reason, now, approved_at, note if approved_at else None))
+        _paper_event(conn, None, event, {"strategy": name, "status": status, "reason": reason, "note": note})
+        conn.commit()
+
+
+def _backtest_evidence() -> dict[str, Optional[dict[str, Any]]]:
+    """晋级用的回测证据。四个新策略来自策略回测；workbench 沿用阶段 3 评分回测的“当前参数”样本外结论。"""
+    ev: dict[str, Optional[dict[str, Any]]] = {n: None for n in strategy_lab.ALL}
+    lab = _LAB.get("backtest_report")
+    if lab is None:
+        try:
+            _paper_init()
+            with _paper_connect() as conn:
+                row = conn.execute("SELECT detail_json FROM paper_events WHERE event='STRATEGY_BACKTEST_REPORT' ORDER BY id DESC LIMIT 1").fetchone()
+            lab = json.loads(row["detail_json"]) if row else None
+        except Exception:
+            lab = None
+    for n, v in ((lab or {}).get("strategies") or {}).items():
+        if n in ev:
+            ev[n] = {"passed": bool(v.get("passed")), "result": v.get("result"), "generated_at": lab.get("generated_at")}
+    try:
+        rep = backtest_report().get("report") or {}
+        verdict = ((rep.get("current_params") or {}).get("verdict")) or None
+        if verdict:
+            ev[strategy_lab.LEGACY] = {"passed": bool(verdict.get("passed")), "result": verdict.get("result"),
+                                       "generated_at": rep.get("generated_at")}
+    except Exception:
+        pass
+    return ev
+
+
+def _strategies_report() -> dict[str, Any]:
+    trades, states, ev = _strategy_trades(), _strategy_states(), _backtest_evidence()
+    slip, rows = _lab_slippage(), []
+    for n in strategy_lab.ALL:
+        s = strategy_lab.stats(trades.get(n, []), _AI_CAPITAL_USDT, slip)
+        rows.append({"strategy": n, "label": strategies.NAMES.get(n, "本地工作台信号"), **states[n], "stats": s,
+                     "backtest": ev[n], "promotion": strategy_lab.promotion_checks(s, ev[n], states[n]["status"])})
+    return {"ok": True, "criteria": strategy_lab.criteria(), "pause_rules": strategy_lab.pause_rules(),
+            "strategies": rows,
+            "lab": {k: _LAB[k] for k in ("running", "last_scan", "last_result", "last_error")},
+            "notes": ["这些门槛是最低验收线，不是盈利保证；100 笔的统计置信度有限，请同时看“平均 R 的 95% 下界”。",
+                      "所有策略共用同一个模拟账本和 5 个仓位，已平仓笔数少的策略优先拿仓位。",
+                      "LIVE_CANDIDATE 只是候选名单：实盘开关仍由你人工开启，策略竞争本身永远只开模拟仓。"]}
+
+
+def _strategy_autopause() -> list[dict[str, Any]]:
+    """自动淘汰：连续亏损 / 近期 PF 过低 / 回撤超限 → 暂停，只能人工恢复。恢复后只看恢复之后的新交易。"""
+    trades, states, changed = _strategy_trades(), _strategy_states(), []
+    for n in strategy_lab.ALL:
+        st = states[n]
+        if st["status"] == strategy_lab.PAUSED:
+            continue
+        rows = trades.get(n, [])
+        if st["status"] == strategy_lab.ACTIVE and st["updated_at"]:
+            rows = [t for t in rows if str(t.get("closed_at") or "") > st["updated_at"]]
+        reason = strategy_lab.pause_reason(rows, _AI_CAPITAL_USDT, _lab_slippage())
+        if reason:
+            _set_strategy_state(n, strategy_lab.PAUSED, "自动淘汰：" + reason, event="STRATEGY_PAUSED")
+            changed.append({"strategy": n, "reason": reason})
+    return changed
+
+
+# ---------------------------------------------------------------- 开仓前的统一拦截
+def _entries_blocked() -> Optional[str]:
+    """任何新开仓（工作台信号、策略竞争、实盘）之前都要过这一关。返回原因或 None。"""
+    if _ENTRIES_HALTED:
+        return "已手动停止新开仓（/halt）；已有持仓照常管理"
+    if not _paper_db_connected():
+        return "数据库连接异常，停止新开仓"
+    try:
+        if not market_router.get_tickers():
+            return "OKX 行情为空，停止新开仓"
+    except Exception as exc:
+        return f"OKX 行情异常，停止新开仓：{type(exc).__name__}"
+    return None
+
+
+def _live_promotion_problem(strategy: str) -> Optional[str]:
+    """实盘只接受人工批准过的候选策略。LIVE_REQUIRE_APPROVED=false 可关闭（不建议）。"""
+    if not _env_bool("LIVE_REQUIRE_APPROVED", True):
+        return None
+    try:
+        status = _strategy_states()[strategy]["status"]
+    except Exception as exc:
+        return f"读不到策略状态，保守拒绝实盘：{type(exc).__name__}"
+    if status != strategy_lab.CANDIDATE:
+        return (f"策略 {strategy} 当前状态 {status}，不是已批准的实盘候选；实盘只接受通过晋级门槛并经人工批准的策略"
+                "（看板“策略竞争”面板）。")
+    return None
+
+
+def _set_halt(halted: bool) -> None:
+    global _ENTRIES_HALTED
+    _ENTRIES_HALTED = halted
+    _save_settings()
+    try:
+        _paper_init()
+        now = _now_iso()
+        with _paper_connect() as conn:
+            if conn.execute("SELECT 1 FROM strategy_state WHERE strategy='__halt__'").fetchone():
+                conn.execute("UPDATE strategy_state SET status=?,updated_at=? WHERE strategy='__halt__'",
+                             ("HALTED" if halted else "RUNNING", now))
+            else:
+                conn.execute("INSERT INTO strategy_state(strategy,status,reason,updated_at) VALUES('__halt__',?,NULL,?)",
+                             ("HALTED" if halted else "RUNNING", now))
+            _paper_event(conn, None, "ENTRIES_HALTED" if halted else "ENTRIES_RESUMED", {})
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _load_halt() -> None:
+    """启动时以数据库为准（文件在 Render 免费实例上重启会丢）。"""
+    global _ENTRIES_HALTED
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            row = conn.execute("SELECT status FROM strategy_state WHERE strategy='__halt__'").fetchone()
+        if row:
+            _ENTRIES_HALTED = row["status"] == "HALTED"
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 策略竞争：只开模拟仓
+def _lab_open(sig: dict[str, Any], price: Optional[float]) -> dict[str, Any]:
+    name, sym, side = sig["strategy"], sig["symbol"], sig["side"]
+    signal_id = f"lab-{name}-{sym}-{sig['bar']}"
+    if not price or not math.isfinite(price) or price <= 0:
+        return {"opened": False, "reason": "没有最新成交价"}
+    with _PAPER_LOCK:
+        preview = _risk_v2_preview(sym, side, price, None,
+                                   {"score": strategies.NEUTRAL_SCORE, "indicators": {"atr": sig["atr"]}})
+        if not preview.get("ok"):
+            _log_risk_reject(signal_id, sym, side, preview.get("reason"))
+            return {"opened": False, "reason": preview.get("reason")}
+        record = {"signal_id": signal_id, "symbol": sym, "direction": side, "source": "strategy-lab",
+                  "strategy": name, "strategy_reason": sig["reason"],
+                  "entry": preview["entry"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
+                  "reward_risk": preview["reward_risk"], "risk_usdt": preview["risk_usdt"],
+                  "nominal_usdt": preview["nominal_usdt"], "notional_usdt": preview["notional_usdt"],
+                  "quantity": preview["quantity"], "leverage": preview["leverage"],
+                  "signal_score": strategies.NEUTRAL_SCORE, "received_at_utc": _now_iso()}
+        res = _paper_open_from_webhook(record, preview)
+    return {"opened": bool(res.get("opened")), "reason": res.get("reason"), "signal_id": signal_id}
+
+
+def _lab_scan_once(bar: int) -> dict[str, Any]:
+    out: dict[str, Any] = {"bar": bar, "symbols": 0, "signals": 0, "opened": [], "rejected": [], "skipped": None}
+    blocked = _entries_blocked()
+    if blocked:
+        out["skipped"] = blocked
+        return out
+    if not risk_engine.enabled():
+        out["skipped"] = "RISK_V2 已关闭，策略竞争不开仓"
+        return out
+    states = _strategy_states()
+    active = [n for n in strategy_lab.LAB if states[n]["status"] != strategy_lab.PAUSED]
+    if not active:
+        out["skipped"] = "四个策略都已暂停"
+        return out
+    try:
+        limit = max(1, int(os.environ.get("STRATEGY_SCAN_SYMBOLS", "20")))
+    except ValueError:
+        limit = 20
+    universe = market_router.get_liquid_universe()[:limit]
+    tickers = market_router.get_tickers()
+    found: list[dict[str, Any]] = []
+    for u in universe:
+        sym = u["symbol"]
+        try:
+            h1, h4 = market_router.cached_candles(sym, "1h", 100), market_router.cached_candles(sym, "4h", 100)
+        except Exception as exc:
+            out["rejected"].append({"symbol": sym, "reason": f"行情不可用：{exc}"})
+            continue
+        out["symbols"] += 1
+        for sig in strategies.evaluate(h1, h4, active):
+            found.append({**sig, "symbol": sym, "bar": h1[-1]["time"]})
+    out["signals"] = len(found)
+    counts = {n: len(v) for n, v in _strategy_trades().items()}
+    for sig in strategy_lab.priority(counts, found):
+        res = _lab_open(sig, _f((tickers.get(sig["symbol"]) or {}).get("last")))
+        item = {"strategy": sig["strategy"], "symbol": sig["symbol"], "side": sig["side"], "reason": res.get("reason")}
+        (out["opened"] if res["opened"] else out["rejected"]).append(item)
+    return out
+
+
+def _lab_loop() -> None:
+    _LAB["running"] = True
+    last_pause = 0.0
+    while True:
+        try:
+            now = time.time()
+            bar = int(now // 3600)
+            # 每根 1h K 线收盘后 90 秒扫一次，保证拿到的都是已收盘数据
+            if _env_bool("STRATEGY_LAB", True) and now - bar * 3600 >= 90 and _LAB["last_bar"] != bar:
+                _LAB["last_bar"] = bar  # 先标记，避免行情持续异常时每 30 秒重试
+                res = _lab_scan_once(bar)
+                _LAB.update(last_result=res, last_scan=_now_iso(), last_error=None)
+            if now - last_pause >= 300:
+                last_pause = now
+                for c in _strategy_autopause():
+                    _LAB["last_result"] = {**(_LAB["last_result"] or {}), "paused": c}
+        except Exception as exc:
+            _LAB["last_error"] = f"{type(exc).__name__}: {exc}"
+        time.sleep(30)
+
+
+@app.on_event("startup")
+def _start_strategy_lab() -> None:
+    _load_halt()
+    if not _LAB["running"]:
+        threading.Thread(target=_lab_loop, name="strategy-lab", daemon=True).start()
+
+
+@app.get("/strategies")
+def strategies_status() -> dict[str, Any]:
+    """阶段 5/6：策略竞争榜（只读）：状态、成交统计、晋级门槛逐项结果。"""
+    try:
+        return _strategies_report()
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _strategy_backtest_job(symbols: list[str], days: int, capital: float) -> None:
+    try:
+        report = strategy_backtest.run_live(symbols, days, capital,
+                                            progress=lambda m: _BACKTEST.update(progress=m))
+        if not report.get("ok"):
+            _BACKTEST["error"] = report.get("reason")
+            return
+        _LAB["backtest_report"] = report
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, None, "STRATEGY_BACKTEST_REPORT", report)
+            conn.commit()
+    except Exception as exc:
+        _BACKTEST["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        _BACKTEST.update(running=False, progress=None)
+
+
+@app.post("/strategies/backtest")
+def strategies_backtest(payload: dict = Body(default={}), x_admin_token: Optional[str] = Header(default=None)):
+    """后台跑四个策略的历史回测 + 样本外验证（需管理令牌；与其它回测共用“同时只跑一个”的限制）。"""
+    denied = _admin_denied(x_admin_token)
+    if denied:
+        return denied
+    try:
+        raw = (payload or {}).get("symbols") or backtest_v2.DEFAULT_SYMBOLS
+        if not isinstance(raw, list):
+            raise ValueError
+        symbols = list(dict.fromkeys(market_router.normalize_symbol(x) for x in raw))
+        days = int((payload or {}).get("days") or 180)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "symbols 须为数组，days 须为整数"})
+    if not 1 <= len(symbols) <= 5 or not 60 <= days <= 365:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "最多 5 个币，天数 60~365（512MB 实例限制）"})
+    with _BACKTEST_LOCK:
+        if _BACKTEST["running"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "已有回测在运行"})
+        _BACKTEST.update(running=True, progress="排队", error=None)
+    threading.Thread(target=_strategy_backtest_job, args=(symbols, days, _AI_CAPITAL_USDT),
+                     name="strategy-backtest", daemon=True).start()
+    return {"ok": True, "started": True, "symbols": symbols, "days": days}
+
+
+@app.post("/strategies/action")
+def strategies_action(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """人工操作：approve（晋级为实盘候选）/ pause / resume（恢复被暂停的）/ revoke（候选降回模拟）。"""
+    denied = _admin_denied(x_admin_token)
+    if denied:
+        return denied
+    name, action = (payload or {}).get("strategy"), (payload or {}).get("action")
+    note = str((payload or {}).get("note") or "")[:200]
+    if name not in strategy_lab.ALL or action not in ("approve", "pause", "resume", "revoke"):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "strategy 或 action 不合法"})
+    row = next(r for r in _strategies_report()["strategies"] if r["strategy"] == name)
+    status = row["status"]
+    if action == "approve":
+        if status == strategy_lab.CANDIDATE:
+            return {"ok": True, "status": status, "reason": "已经是实盘候选"}
+        if not row["promotion"]["eligible"]:
+            failed = [c["name"] for c in row["promotion"]["checks"] if not c["ok"]]
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "未满足晋级门槛：" + "；".join(failed),
+                                                          "promotion": row["promotion"]})
+        _set_strategy_state(name, strategy_lab.CANDIDATE, "人工批准晋级为实盘候选", note, event="STRATEGY_APPROVED")
+    elif action == "pause":
+        _set_strategy_state(name, strategy_lab.PAUSED, "人工暂停", note, event="STRATEGY_PAUSED")
+    elif action == "resume":
+        if status != strategy_lab.PAUSED:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": f"当前状态是 {status}，不是暂停"})
+        _set_strategy_state(name, strategy_lab.ACTIVE, "人工恢复（自动淘汰规则只看恢复之后的新交易）", note, event="STRATEGY_RESUMED")
+    else:
+        if status != strategy_lab.CANDIDATE:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": f"当前状态是 {status}，不是候选"})
+        _set_strategy_state(name, strategy_lab.ACTIVE, "人工撤销候选资格", note, event="STRATEGY_REVOKED")
+    return {"ok": True, "status": _strategy_states()[name]["status"]}
+
+
+# ---------------------------------------------------------------- 实盘安全：停开仓 / 紧急平仓
+@app.get("/safety")
+def safety_status() -> dict[str, Any]:
+    return {"ok": True, "entries_halted": _ENTRIES_HALTED, "entries_blocked_reason": _entries_blocked(),
+            "live": _live_trading_status(), "live_require_approved": _env_bool("LIVE_REQUIRE_APPROVED", True),
+            "checked_at": _now_iso()}
+
+
+@app.post("/halt")
+def halt(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """一键停止 / 恢复新开仓（工作台信号、策略竞争、实盘全部生效）。已有持仓照常管理。"""
+    denied = _admin_denied(x_admin_token)
+    if denied:
+        return denied
+    halted = (payload or {}).get("halted")
+    if not isinstance(halted, bool):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "halted 必须是 true/false"})
+    _set_halt(halted)
+    return {"ok": True, "entries_halted": _ENTRIES_HALTED}
+
+
+def _emergency_close_paper() -> list[dict[str, Any]]:
+    closed = []
+    with _PAPER_LOCK:
+        _paper_init()
+        try:
+            tickers = market_router.get_tickers(force=True)
+        except Exception:
+            tickers = {}
+        with _paper_connect() as conn:
+            for pos in conn.execute("SELECT * FROM paper_positions WHERE status='OPEN'").fetchall():
+                live_px = _f((tickers.get(pos["symbol"]) or {}).get("last"))
+                price = live_px or _f(pos["last_price"]) or float(pos["entry"])
+                pnl = _paper_close_piece(conn, pos, float(pos["remaining_qty"]), price, "EMERGENCY_CLOSE")
+                conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?", (_now_iso(), pos["id"]))
+                closed.append({"symbol": pos["symbol"], "side": pos["side"], "exit": price,
+                               "price_source": "ticker" if live_px else "last_price", "net_pnl": round(pnl, 6)})
+            conn.commit()
+    return closed
+
+
+def _emergency_close_live() -> dict[str, Any]:
+    """平掉 OKX 账户全部永续持仓并撤掉未触发的 OCO 保护单。只平仓，不开仓。
+    注意：这段没有对真实 OKX 联调过，只做了离线单测；第一次请先在 OKX_DEMO=true 的模拟盘环境试。"""
+    if not all(_okx_creds()):
+        return {"attempted": False, "reason": "未配置 OKX 凭据，没有操作实盘"}
+    out: dict[str, Any] = {"attempted": True, "closed": [], "errors": [], "algos_cancelled": 0, "remaining": None}
+    with _LIVE_LOCK:
+        pos = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+        if pos.get("code") != "0":
+            out["errors"].append("读取持仓失败：" + _okx_err(pos))
+            return out
+        for x in pos.get("data", []):
+            try:
+                if abs(float(x.get("pos") or 0)) <= 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            body = {"instId": x["instId"], "mgnMode": x.get("mgnMode") or "isolated", "autoCxl": True}
+            if x.get("posSide") in ("long", "short"):
+                body["posSide"] = x["posSide"]
+            r = _okx_call("POST", "/api/v5/trade/close-position", body=body)
+            (out["closed"] if r.get("code") == "0" else out["errors"]).append(
+                x["instId"] if r.get("code") == "0" else f"{x['instId']}: {_okx_err(r)}")
+        al = _okx_call("GET", "/api/v5/trade/orders-algo-pending", {"ordType": "oco", "instType": "SWAP"})
+        if al.get("code") == "0":
+            items = [{"algoId": a["algoId"], "instId": a["instId"]} for a in al.get("data", []) if a.get("algoId")]
+            for i in range(0, len(items), 10):
+                r = _okx_call("POST", "/api/v5/trade/cancel-algos", body=items[i:i + 10])
+                if r.get("code") == "0":
+                    out["algos_cancelled"] += len(items[i:i + 10])
+                else:
+                    out["errors"].append("撤保护单失败：" + _okx_err(r))
+        chk = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+        if chk.get("code") == "0":
+            out["remaining"] = [x.get("instId") for x in chk.get("data", []) if abs(float(x.get("pos") or 0)) > 0]
+    return out
+
+
+@app.post("/emergency/close")
+def emergency_close(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """紧急平仓：先停止新开仓，再平模拟仓；scope=all 时同时平 OKX 实盘仓位并撤保护单。
+    需要管理令牌 + confirm=true。不看 LIVE_TRADING / DRY_RUN（关掉实盘之后仍然要能平掉遗留仓位）。"""
+    denied = _admin_denied(x_admin_token)
+    if denied:
+        return denied
+    if (payload or {}).get("confirm") is not True or (payload or {}).get("scope") not in ("paper", "all"):
+        return JSONResponse(status_code=400, content={"ok": False,
+                            "reason": "需要 confirm=true，且 scope 为 paper（只平模拟仓）或 all（模拟 + OKX 实盘）"})
+    _set_halt(True)
+    res: dict[str, Any] = {"ok": True, "entries_halted": True, "paper_closed": _emergency_close_paper()}
+    if payload["scope"] == "all":
+        try:
+            res["live"] = _emergency_close_live()
+        except Exception as exc:
+            res["live"] = {"attempted": True, "errors": [f"{type(exc).__name__}: {exc}。请立刻到 OKX 手动核对持仓。"]}
+        if res["live"].get("errors") or res["live"].get("remaining"):
+            res["ok"] = False
+    return res
+
+
+@app.get("/signals/v2")
+def signals_v2(refresh: bool = False) -> dict[str, Any]:
+    """v2.0 阶段 1：流动性币池多指标评分扫描（只读，结果缓存 SCAN_CACHE_SECONDS 秒）。"""
+    try:
+        return signal_scanner.scan(force=refresh)
+    except Exception as exc:
+        return {"ok": False, "engine": "v2.0-phase1", "error": f"{type(exc).__name__}: {exc}"}
+
+
+@app.get("/signals/score")
+def signals_score(symbol: str = "BTCUSDT") -> dict[str, Any]:
+    """单币评分明细（含各维度得分与拦截原因）。"""
+    try:
+        ok, why, liq = market_router.liquidity_ok(symbol)
+        return {"liquidity_ok": ok, "liquidity_reason": why, "liquidity": liq,
+                "score": signal_scanner.score_live(symbol)}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @app.get("/paper")
@@ -1221,13 +2028,16 @@ def _swing_levels(symbol: str, direction: str, entry: float) -> dict[str, Any]:
             "swing_window_bars": len(window)}
 
 
-def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> dict[str, Any]:
+def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any],
+                             risk_v2: bool = False, paper: bool = False) -> dict[str, Any]:
     """校验一条 webhook 信号，算出止损/止盈和仓位预览。
 
     返回 ok=True 时带 order_payload（可直接喂给 _build_order_preview /
     execute_live_order）；ok=False 时带 reason，说明哪条守卫拦住了。
     守卫顺序：字段与方向 → 时间戳新鲜度 → 趋势配合/同向 → 价格贴近市价
     → 摆动止损/止盈与 RR → 仓位与杠杆（复用 _build_order_preview 的校验）。
+    paper=True 时（模拟盘走 v1 摆动止损路径，RISK_V2 关闭时）：杠杆上限
+    不拒绝，v2.0.0-p7 起模拟盘不设杠杆上限；实盘一律按 20x 上限拒绝。
     """
     symbol = market_router.normalize_symbol(payload.get("symbol"))
     direction = str(payload.get("direction") or "").strip().upper()
@@ -1259,6 +2069,8 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
         return {"ok": False,
                 "reason": f"信号价 {entry} 与市价 {last_close} 偏离超过 2%，"
                           "可能是过期或错误信号，不开单"}
+    if risk_v2:  # 价位和仓位在评分之后由阶段 2 计算
+        return {"ok": True, "preview": {"side": direction}, "entry": entry}
     swing = _swing_levels(symbol, direction, entry)
     if not swing.get("ok"):
         return {"ok": False, "reason": swing.get("reason")}
@@ -1267,7 +2079,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
         "stop": swing["stop"], "tp1": swing["tp1"], "tp2": swing["tp2"],
         "equity_usdt": _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT),
     }
-    preview = _build_order_preview(order_payload)
+    preview = _build_order_preview(order_payload, enforce_leverage_cap=not paper)
     if not preview.get("ok"):
         return {"ok": False, "reason": preview.get("reason")}
     fr = okx_fee_rates(symbol)
@@ -1331,7 +2143,9 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     超过 5 分钟视为过期）、id（唯一信号 id，1 小时内重复只记一次）。
     校验通过后按摆动高低点算止损/止盈（TP1=1R、TP2=2R），再走同一套
     守卫：BTC 不配合做多不开、趋势不同向不开、RR < 1:2 不开、
-    名义价值 < 5 USDT 不开、杠杆 > 20x 不开、最多同时 5 个实盘仓且同币不重复。
+    名义价值 < 5 USDT 不开。实盘另有：杠杆 > 20x 不开、最多同时 5 个
+    实盘仓且同币不重复；模拟盘 v2.0.0-p7 起不限制同时持仓数和杠杆，
+    高分信号按目标杠杆（>=80 分 20x、70~80 分 10x）直接定仓。
     默认（LIVE_TRADING=false 或 DRY_RUN=true）只记纸面候选，不发真单；
     实盘开启时才走已有的 execute_live_order()，不另开下单路径。
     """
@@ -1381,10 +2195,18 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
         return JSONResponse(status_code=400,
                             content={"accepted": False, "status_code": 400,
                                      "reason": f"信号时间戳已过期 {age:.0f} 秒（超过 5 分钟），不开单"})
+    # 阶段 6：手动停止 / 数据库或行情异常时不开新仓。放在登记去重之前，恢复后同一信号可重推
+    blocked = _entries_blocked()
+    if blocked:
+        return {"accepted": False, "status_code": 200, "symbol": symbol, "signal_id": signal_id,
+                "direction": str(payload.get("direction") or "").upper(), "gate": "halt", "reason": blocked}
     # 先完成行情校验，再登记去重。若行情接口临时异常导致请求 5xx，
     # 本地发送器可以安全重试，不会被“提前记为已收到”永久吞掉。
     trend = fetch_trend([symbol, "BTCUSDT"])
-    check = _validate_webhook_signal({**payload, "symbol": symbol}, trend)
+    # 阶段 2 只作用于模拟盘；实盘开启时价位与仓位仍走原逻辑
+    risk_v2 = risk_engine.enabled() and not _live_trading_status()["live_trading"]
+    check = _validate_webhook_signal({**payload, "symbol": symbol}, trend, risk_v2,
+                                     paper=not _live_trading_status()["live_trading"])
     _WEBHOOK_SEEN_IDS[signal_id] = now
     # 清掉 1 小时以上的去重记录，避免内存一直涨。
     for old_id in [k for k, v in _WEBHOOK_SEEN_IDS.items()
@@ -1395,26 +2217,57 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                 "signal_id": signal_id, "direction": str(payload.get("direction") or "").upper(),
                 "reason": check.get("reason"),
                 "btc_cooperates": trend.get("btc_cooperates")}
-    preview = check["preview"]
-    record = {
-        "signal_id": signal_id, "symbol": symbol,
-        "direction": preview["side"], "source": "trend-workbench",
-        "entry": preview["entry"], "stop": preview["stop"],
-        "tp1": preview["tp1"], "tp2": preview["tp2"],
-        "reward_risk": preview["reward_risk"],
-        "risk_usdt": preview["risk_usdt"],
-        "nominal_usdt": preview["nominal_usdt"],
-        "notional_usdt": preview["notional_usdt"],
-        "quantity": preview["quantity"],
-        "leverage": preview["leverage"],
-        "fee_estimate_usdt": check["fee_estimate_usdt"],
-        "fee_estimate": check.get("fee_estimate"),
-        "btc_cooperates": trend.get("btc_cooperates"),
-        "received_at_utc": _now_iso(),
-    }
+    v2_gate = None
+    if _env_bool("SIGNAL_V2_GATE", True):
+        v2_gate = signal_scanner.webhook_gate(symbol, str(check["preview"]["side"]))
+        if not v2_gate.get("ok"):
+            _log_gate_reject(signal_id, symbol, str(check["preview"]["side"]), v2_gate)
+            return {"accepted": False, "status_code": 200, "symbol": symbol, "signal_id": signal_id,
+                    "direction": str(payload.get("direction") or "").upper(),
+                    "reason": v2_gate.get("reason"), "gate": "v2",
+                    "signal_score": (v2_gate.get("score") or {}).get("score"),
+                    "btc_cooperates": trend.get("btc_cooperates")}
+    def _make_record(preview: dict[str, Any], fee_estimate: Optional[dict[str, Any]]) -> dict[str, Any]:
+        record = {
+            "signal_id": signal_id, "symbol": symbol, "strategy": strategy_lab.LEGACY,
+            "direction": preview["side"], "source": "trend-workbench",
+            "entry": preview["entry"], "stop": preview["stop"],
+            "tp1": preview["tp1"], "tp2": preview["tp2"],
+            "reward_risk": preview["reward_risk"],
+            "risk_usdt": preview["risk_usdt"],
+            "nominal_usdt": preview["nominal_usdt"],
+            "notional_usdt": preview["notional_usdt"],
+            "quantity": preview["quantity"],
+            "leverage": preview["leverage"],
+            "fee_estimate_usdt": (fee_estimate or {}).get("round_trip_fee_estimate_usdt"),
+            "fee_estimate": fee_estimate,
+            "btc_cooperates": trend.get("btc_cooperates"),
+            "signal_score": ((v2_gate or {}).get("score") or {}).get("score"),
+            "score_components": ((v2_gate or {}).get("score") or {}).get("components"),
+            "score_indicators": ((v2_gate or {}).get("score") or {}).get("indicators"),
+            "received_at_utc": _now_iso(),
+        }
+        return record
+
     live = _live_trading_status()
+    if risk_v2 and live["live_trading"]:
+        return {"accepted": False, "status_code": 200, "symbol": symbol, "signal_id": signal_id,
+                "reason": "处理过程中实盘开关发生变化，本条信号作废"}
     if not live["live_trading"]:
-        paper_result = _paper_open_from_webhook(record, preview)
+        with _PAPER_LOCK:
+            if risk_v2:
+                preview = _risk_v2_preview(symbol, check["preview"]["side"], check["entry"],
+                                           _f(payload.get("equity_usdt")), (v2_gate or {}).get("score"))
+                if not preview.get("ok"):
+                    _log_risk_reject(signal_id, symbol, check["preview"]["side"], preview.get("reason"))
+                    return {"accepted": False, "status_code": 200, "symbol": symbol, "signal_id": signal_id,
+                            "direction": check["preview"]["side"], "gate": "risk",
+                            "reason": preview.get("reason"), "btc_cooperates": trend.get("btc_cooperates")}
+                fee_estimate = _fee_estimate_for_notional(symbol, preview["notional_usdt"])
+            else:
+                preview, fee_estimate = check["preview"], check.get("fee_estimate")
+            record = _make_record(preview, fee_estimate)
+            paper_result = _paper_open_from_webhook(record, preview)
         _WEBHOOK_CANDIDATES.append({**record, "mode": "paper",
                                     "paper_opened": paper_result.get("opened"),
                                     "paper_reason": paper_result.get("reason")})
@@ -1427,6 +2280,12 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                 "reason": ("模拟仓已创建，未发送币安订单" if paper_result.get("opened")
                            else f"信号已接收但未开模拟仓：{paper_result.get('reason')}"),
                 **record}
+    preview = check["preview"]
+    record = _make_record(preview, check.get("fee_estimate"))
+    promo = _live_promotion_problem(strategy_lab.LEGACY)
+    if promo:
+        return {"accepted": False, "status_code": 200, "symbol": symbol, "signal_id": signal_id,
+                "direction": record["direction"], "gate": "promotion", "reason": promo}
     # 实盘：信号过风控后自动下单（没信号不下；非 OKX 在线合约在前面已被拒绝）。
     with _LIVE_LOCK:
         live_result = execute_live_order(preview, signal_id)
@@ -1463,6 +2322,16 @@ def live_switch(payload: dict = Body(...), x_admin_token: Optional[str] = Header
     if enabled and not all(_okx_creds()):
         return JSONResponse(status_code=400, content={"ok": False,
                             "reason": "Render 里还没配齐 OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE"})
+    if enabled:
+        try:
+            cfg = _okx_call("GET", "/api/v5/account/config")
+        except Exception as exc:
+            return JSONResponse(status_code=502, content={"ok": False, "reason": f"读取 OKX 账户配置失败：{type(exc).__name__}"})
+        if cfg.get("code") != "0" or not cfg.get("data"):
+            return JSONResponse(status_code=400, content={"ok": False, "reason": "读取 OKX 账户配置失败：" + _okx_err(cfg)})
+        problem = _okx_perm_problem(cfg["data"][0])
+        if problem:
+            return JSONResponse(status_code=400, content={"ok": False, "reason": problem})
     _LIVE_ENABLED = enabled
     persisted = _save_settings()
     return {"ok": True, "persisted": persisted, "live_enabled": _LIVE_ENABLED,
