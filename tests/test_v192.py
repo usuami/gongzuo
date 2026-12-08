@@ -7,23 +7,20 @@ class V192Tests(unittest.TestCase):
         self.assertAlmostEqual(main.RISK_PER_TRADE, 0.04)
         self.assertEqual(main.MAX_LEVERAGE, 20)
         self.assertEqual(main.MAX_OPEN_POSITIONS, 5)
-        self.assertAlmostEqual(main.MAX_PORTFOLIO_RISK, 0.12)
+        # v1.9.3 removed the 12% portfolio cap: max simultaneous risk is now
+        # 5 positions x 4% = 20% of equity.
+        self.assertFalse(hasattr(main, "MAX_PORTFOLIO_RISK"))
 
-    def test_live_is_hard_locked_even_if_env_requests_it(self):
-        old = dict(os.environ)
-        try:
-            os.environ["LIVE_TRADING"] = "true"
-            os.environ["DRY_RUN"] = "false"
-            os.environ["OKX_API_KEY"] = "dummy"
-            os.environ["OKX_API_SECRET"] = "dummy"
-            os.environ["OKX_API_PASSPHRASE"] = "dummy"
-            self.assertFalse(main._live_trading_status()["live_trading"])
-            self.assertTrue(main._live_trading_status()["live_trading_hard_locked"])
-            result = main.execute_live_order({"symbol":"BTCUSDT"})
-            self.assertFalse(result["executed"])
-            self.assertFalse(result["sent_to_exchange"])
-        finally:
-            os.environ.clear(); os.environ.update(old)
+    def test_live_is_not_hard_locked_but_still_gated(self):
+        # v1.9.3 removed the v1.9.2 live hard lock. Live is an option again,
+        # but it still needs switch + keys + DRY_RUN off; with the default
+        # test env (switch off, no keys) nothing goes live.
+        st = main._live_trading_status()
+        self.assertFalse(st["live_trading_hard_locked"])
+        self.assertFalse(st["live_trading"])
+        result = main.execute_live_order({"symbol": "BTCUSDT"})
+        self.assertFalse(result["executed"])
+        self.assertFalse(result["sent_to_exchange"])
 
     def test_backtest_rejects_insufficient_history(self):
         self.assertFalse(backtest.run_backtest("BTCUSDT", [], [], 10)["ok"])
@@ -51,55 +48,53 @@ class V192Tests(unittest.TestCase):
             result=main._build_order_preview({'symbol':'TESTUSDT','side':'LONG','entry':100,'stop':98,'tp1':102,'tp2':104,'equity_usdt':10})
             self.assertTrue(result['ok'],result)
             self.assertAlmostEqual(result['risk_usdt'],0.4,places=6)
-            self.assertEqual(result['leverage_cap'],20)
+            # v1.9.3+ returns computed "leverage" (capped at 20x by the
+            # leverage check above); there is no "leverage_cap" key.
+            self.assertGreaterEqual(result['leverage'],1)
+            self.assertLessEqual(result['leverage'],20)
         finally:
             main._AI_CAPITAL_USDT=old_cap
             market_router.instrument_size_rules=old
 
-    def test_paper_open_requires_backtest_approval_and_auto_enable(self):
+    def test_paper_open_works_by_default_without_backtest_gate(self):
+        # v1.9.3 removed the PAPER_BACKTEST_APPROVED / PAPER_AUTO_OPEN_ENABLED
+        # gate: webhook signals that pass risk checks open paper positions
+        # by default. There is no approval flag left in main.
         import tempfile
+        self.assertFalse(hasattr(main, "PAPER_BACKTEST_APPROVED"))
+        self.assertFalse(hasattr(main, "PAPER_AUTO_OPEN_ENABLED"))
         old_path=main.PAPER_DB_PATH
-        old_approved=main.PAPER_BACKTEST_APPROVED
-        old_enabled=main.PAPER_AUTO_OPEN_ENABLED
         try:
             with tempfile.TemporaryDirectory() as d:
                 main.PAPER_DB_PATH=os.path.join(d,'paper.sqlite3')
-                main.PAPER_BACKTEST_APPROVED=False
-                main.PAPER_AUTO_OPEN_ENABLED=False
                 rec={'signal_id':'gate-test','symbol':'BTCUSDT','direction':'LONG'}
                 result=main._paper_open_from_webhook(rec,{'entry':100,'stop':98,'tp1':102,'tp2':104,'quantity':0.1,'risk_usdt':0.4})
-                self.assertFalse(result['opened'])
-                self.assertIn('回测',result['reason'])
+                self.assertTrue(result['opened'],result)
         finally:
             main.PAPER_DB_PATH=old_path
-            main.PAPER_BACKTEST_APPROVED=old_approved
-            main.PAPER_AUTO_OPEN_ENABLED=old_enabled
 
-    def test_portfolio_risk_cap_and_five_position_ceiling(self):
+    def test_no_portfolio_cap_five_position_ceiling_only(self):
+        # v1.9.3 removed the 12% portfolio cap. Five 4%-risk positions may
+        # now open together (max simultaneous risk 20%); only the 5-position
+        # ceiling still blocks a 6th symbol.
         import tempfile
         old_path=main.PAPER_DB_PATH
-        old_approved=main.PAPER_BACKTEST_APPROVED
-        old_enabled=main.PAPER_AUTO_OPEN_ENABLED
         old_capital=main._AI_CAPITAL_USDT
         try:
             with tempfile.TemporaryDirectory() as d:
                 main.PAPER_DB_PATH=os.path.join(d,'paper.sqlite3')
-                main.PAPER_BACKTEST_APPROVED=True
-                main.PAPER_AUTO_OPEN_ENABLED=True
                 main._AI_CAPITAL_USDT=10.0
-                for i,sym in enumerate(("BTCUSDT","ETHUSDT","SOLUSDT"),1):
+                for i,sym in enumerate(("BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","DOGEUSDT"),1):
                     rec={"signal_id":f"portfolio-{i}","symbol":sym,"direction":"LONG"}
                     pv={"entry":100,"stop":98,"tp1":102,"tp2":104,"quantity":0.1,"risk_usdt":0.4,"equity_usdt":10}
-                    self.assertTrue(main._paper_open_from_webhook(rec,pv)["opened"])
-                rec={"signal_id":"portfolio-4","symbol":"XRPUSDT","direction":"SHORT"}
-                pv={"entry":100,"stop":102,"tp1":98,"tp2":96,"quantity":0.1,"risk_usdt":0.4,"equity_usdt":10}
+                    self.assertTrue(main._paper_open_from_webhook(rec,pv)["opened"], sym)
+                rec={"signal_id":"portfolio-6","symbol":"ADAUSDT","direction":"LONG"}
+                pv={"entry":100,"stop":98,"tp1":102,"tp2":104,"quantity":0.1,"risk_usdt":0.4,"equity_usdt":10}
                 result=main._paper_open_from_webhook(rec,pv)
                 self.assertFalse(result["opened"])
-                self.assertIn("组合风险预算超限",result["reason"])
+                self.assertIn("已达上限",result["reason"])
         finally:
             main.PAPER_DB_PATH=old_path
-            main.PAPER_BACKTEST_APPROVED=old_approved
-            main.PAPER_AUTO_OPEN_ENABLED=old_enabled
             main._AI_CAPITAL_USDT=old_capital
 
 if __name__ == "__main__":

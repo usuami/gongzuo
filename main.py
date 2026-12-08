@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.3）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.4）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -158,12 +158,52 @@ _WEBHOOK_SEEN_IDS: dict[str, float] = {}
 # 不是持久账本，服务重启即清空；真正的模拟仓以 5U 模拟盘账本为准。
 _WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 
-# v1.8.0 paper-trading database. Use a Render Persistent Disk path in production.
+# v1.9.4: PostgreSQL (Supabase) is preferred when DATABASE_URL is configured.
+# SQLite remains available for local development/tests and legacy deployments.
 PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/tmp/paper-trading.sqlite3")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 PAPER_MAX_OPEN_POSITIONS = MAX_OPEN_POSITIONS
 
 
-def _paper_connect() -> sqlite3.Connection:
+class _PostgresCompat:
+    """Small sqlite-like adapter for the paper ledger's limited SQL surface."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql: str, params=()):
+        from psycopg2.extras import RealDictCursor
+        sql = sql.replace("?", "%s")
+        sql = sql.replace("MAX(0,remaining_qty-%s)", "GREATEST(0,remaining_qty-%s)")
+        ignored = sql.lstrip().upper().startswith("INSERT OR IGNORE INTO")
+        if ignored:
+            sql = sql.replace("INSERT OR IGNORE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
+        cur = self.raw.cursor(cursor_factory=RealDictCursor)
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self.raw.commit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type:
+            self.raw.rollback()
+        else:
+            self.raw.commit()
+        self.raw.close()
+        return False
+
+
+def _paper_connect():
+    if DATABASE_URL:
+        try:
+            import psycopg2
+        except ImportError as exc:
+            raise RuntimeError("已设置 DATABASE_URL，但缺少 psycopg2-binary 依赖") from exc
+        raw = psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=10)
+        return _PostgresCompat(raw)
     path = Path(PAPER_DB_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=20)
@@ -175,22 +215,40 @@ def _paper_connect() -> sqlite3.Connection:
 
 def _paper_init() -> None:
     with _paper_connect() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS paper_signals (
-            signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
-            payload_json TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
-            created_at TEXT NOT NULL)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT UNIQUE NOT NULL,
-            symbol TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL,
-            stop REAL NOT NULL, tp1 REAL NOT NULL, tp2 REAL NOT NULL,
-            quantity REAL NOT NULL, remaining_qty REAL NOT NULL,
-            tp1_done INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
-            realized_pnl REAL NOT NULL DEFAULT 0, fees_paid REAL NOT NULL DEFAULT 0,
-            opened_at TEXT NOT NULL, closed_at TEXT, last_price REAL,
-            preview_json TEXT NOT NULL)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
-            detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        if DATABASE_URL:
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_signals (
+                signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+                payload_json TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+                created_at TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+                id BIGSERIAL PRIMARY KEY, signal_id TEXT UNIQUE NOT NULL,
+                symbol TEXT NOT NULL, side TEXT NOT NULL, entry DOUBLE PRECISION NOT NULL,
+                stop DOUBLE PRECISION NOT NULL, tp1 DOUBLE PRECISION NOT NULL, tp2 DOUBLE PRECISION NOT NULL,
+                quantity DOUBLE PRECISION NOT NULL, remaining_qty DOUBLE PRECISION NOT NULL,
+                tp1_done INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+                realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0, fees_paid DOUBLE PRECISION NOT NULL DEFAULT 0,
+                opened_at TEXT NOT NULL, closed_at TEXT, last_price DOUBLE PRECISION,
+                preview_json TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
+                id BIGSERIAL PRIMARY KEY, signal_id TEXT, event TEXT NOT NULL,
+                detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        else:
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_signals (
+                signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+                payload_json TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+                created_at TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT UNIQUE NOT NULL,
+                symbol TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL,
+                stop REAL NOT NULL, tp1 REAL NOT NULL, tp2 REAL NOT NULL,
+                quantity REAL NOT NULL, remaining_qty REAL NOT NULL,
+                tp1_done INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+                realized_pnl REAL NOT NULL DEFAULT 0, fees_paid REAL NOT NULL DEFAULT 0,
+                opened_at TEXT NOT NULL, closed_at TEXT, last_price REAL,
+                preview_json TEXT NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
+                detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
         conn.commit()
 
 
@@ -229,7 +287,7 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
             _now_iso(), float(preview["entry"]), json.dumps(preview, ensure_ascii=False)))
         _paper_event(conn, record["signal_id"], "OPENED", {"symbol": record["symbol"], "side": record["direction"], "entry": preview["entry"], "quantity": preview["quantity"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"]})
         conn.commit()
-        return {"opened": True, "position_id": conn.execute("SELECT last_insert_rowid()").fetchone()[0],
+        return {"opened": True, "position_id": conn.execute("SELECT currval(pg_get_serial_sequence('paper_positions','id')) AS id").fetchone()["id"] if DATABASE_URL else conn.execute("SELECT last_insert_rowid()").fetchone()[0],
                 "quantity": preview["quantity"], "entry": preview["entry"]}
 
 
@@ -883,7 +941,7 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.9.3")
+app = FastAPI(title="NEXUS QUANT", version="1.9.4")
 
 
 # ---------------------------------------------------------------- v1.8.3 修复
@@ -920,7 +978,16 @@ def _start_paper_engine() -> None:
 
 
 def _db_persistent() -> bool:
-    return not str(PAPER_DB_PATH).startswith("/tmp/")
+    return bool(DATABASE_URL) or not str(PAPER_DB_PATH).startswith("/tmp/")
+
+
+def _paper_db_connected() -> bool:
+    try:
+        with _paper_connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -940,10 +1007,10 @@ def head_root():
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
-    return {"ok": True, "version": "1.9.3", "mode": "paper_or_live_switchable",
+    return {"ok": True, "version": "1.9.4", "mode": "paper_or_live_switchable",
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
-            "paper_db_persistent": _db_persistent(), "paper_db_path": PAPER_DB_PATH,
+            "paper_db_persistent": _db_persistent(), "paper_db_connected": _paper_db_connected(), "paper_db_backend": "postgresql" if DATABASE_URL else "sqlite", "paper_db_path": ("Supabase PostgreSQL" if DATABASE_URL else PAPER_DB_PATH),
             "checked_at": _now_iso()}
 
 
