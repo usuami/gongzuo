@@ -12,6 +12,9 @@ from typing import Any, Optional
 MIN_TRADES = 20       # 少于这个数不提任何建议
 MIN_SEGMENT = 8       # 分组少于这个数不判为弱点
 TUNABLE = {"SIGNAL_MIN_SCORE": (60.0, 85.0), "ATR_STOP_MULT": (1.0, 3.5), "TRAIL_ATR_MULT": (1.0, 3.5)}
+# v2.0.0-p10：阶梯参数只开放“回测对照”（/review/validate），不进自动建议（review() 只给上面三个参数提建议）
+LADDER_VALIDATE = {"LADDER_ON": (0.0, 1.0), "LADDER_BE_R": (0.2, 2.0), "LADDER_LOCK_R": (0.3, 3.0),
+                   "LADDER_LOCK_PROFIT_R": (0.1, 2.0)}
 
 
 def _hours(a: Optional[str], b: Optional[str]) -> Optional[float]:

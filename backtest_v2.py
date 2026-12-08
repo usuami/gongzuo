@@ -155,7 +155,8 @@ def simulate(data: dict[str, dict], signals: dict[int, list[dict]], start: int, 
                  "tp1": levels["tp1"], "tp2": levels["tp2"], "atr": sig["atr"], "quantity": size[0],
                  "tp1_qty": size[1], "remaining_qty": size[0], "tp1_done": False, "best": entry,
                  "status": "OPEN", "realized_pnl": 0.0, "fees_paid": 0.0, "funding_paid": 0.0,
-                 "last_price": entry, "opened_at": _iso(t), "closed_at": None, "score": sig["score"]}
+                 "last_price": entry, "opened_at": _iso(t), "closed_at": None, "score": sig["score"],
+                 "r": levels["stop_distance"]}  # 1R = 开仓止损距离，浮盈保护阶梯用（与模拟盘 r_distance 一致）
             positions.append(p)
             opened[sym] = p
         # 2) 用本根 K 线管理持仓
@@ -191,9 +192,13 @@ def simulate(data: dict[str, dict], signals: dict[int, list[dict]], start: int, 
                 close(p, p["remaining_qty"], p["tp2"], t + H1, "TP2_FINAL_CLOSE")
             if p["status"] == "OPEN":
                 p["last_price"] = bar["close"]
-                if p["tp1_done"]:  # 新止损从下一根开始生效
-                    p["stop"], p["best"] = risk_engine.trail_stop(p["side"], p["entry"], p["stop"],
-                                                                  p["best"], best, p["atr"])
+                # v2.0.0-p10：回测也跑浮盈保护阶梯（与模拟盘同一个 risk_engine.ladder_stop），
+                # 按本根最高/最低价触发，新止损从下一根开始生效（止损优先，不偷看根内顺序）
+                p["stop"], _ = risk_engine.ladder_stop(p["side"], p["entry"], p["stop"], bar["close"], p["r"], best=best)
+                if p["tp1_done"]:
+                    trail, p["best"] = risk_engine.trail_stop(p["side"], p["entry"], p["stop"],
+                                                              p["best"], best, p["atr"])
+                    p["stop"] = max(p["stop"], trail) if long else min(p["stop"], trail)
         curve.append(capital + sum(p["realized_pnl"] - p["fees_paid"] for p in positions)
                      + sum((p["last_price"] - p["entry"]) * p["remaining_qty"] * (1 if p["side"] == "LONG" else -1)
                            for p in opened.values()))
@@ -290,7 +295,10 @@ def run(data: dict[str, dict], capital: float, split: float = 0.7,
 
 
 # ---------------------------------------------------------------- 阶段 4：参数建议对照
-PARAM_KEYS = {"SIGNAL_MIN_SCORE": "min_score", "ATR_STOP_MULT": "atr_stop_mult", "TRAIL_ATR_MULT": "trail_atr_mult"}
+PARAM_KEYS = {"SIGNAL_MIN_SCORE": "min_score", "ATR_STOP_MULT": "atr_stop_mult", "TRAIL_ATR_MULT": "trail_atr_mult",
+              "LADDER_ON": "ladder_on", "LADDER_BE_R": "ladder_be_r", "LADDER_LOCK_R": "ladder_lock_r",
+              "LADDER_LOCK_PROFIT_R": "ladder_lock_profit_r"}
+_RISK_KEYS = ("atr_stop_mult", "trail_atr_mult", "ladder_on", "ladder_be_r", "ladder_lock_r", "ladder_lock_profit_r")
 
 
 def compare(data: dict[str, dict], capital: float, param: str, suggested: float,
@@ -305,13 +313,12 @@ def compare(data: dict[str, dict], capital: float, param: str, suggested: float,
     last = max(data[s]["h1"][-1]["time"] for s in traded) + H1
     mid = (first + last) // 2 // H1 * H1
     cfg = risk_engine.config()
-    base = {"min_score": signal_engine.min_score(), "atr_stop_mult": cfg["atr_stop_mult"],
-            "trail_atr_mult": cfg["trail_atr_mult"]}
+    base = {"min_score": signal_engine.min_score(), **{k: cfg[k] for k in _RISK_KEYS}}
     halves, better = [], []
     for a, b in ((first, mid), (mid, last)):
         res = {}
         for name, v in (("current", base), ("suggested", {**base, key: float(suggested)})):
-            with risk_engine.override(atr_stop_mult=v["atr_stop_mult"], trail_atr_mult=v["trail_atr_mult"]):
+            with risk_engine.override(**{k: v[k] for k in _RISK_KEYS}):
                 res[name] = simulate(data, signals, a, b, capital, v["min_score"])
         halves.append(res)
         quality = lambda m: m["net_pnl_usdt"] / capital * 100 / max(m["max_drawdown_pct"], 1.0)

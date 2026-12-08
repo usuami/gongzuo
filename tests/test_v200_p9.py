@@ -189,7 +189,8 @@ class PaperLadderTests(unittest.TestCase):
                          "SELECT event, detail_json FROM paper_events WHERE signal_id=? "
                          "AND event IN ('TP1_HALF_CLOSE','STOP_LOSS','TRAILING_STOP') ORDER BY rowid",
                          ("p9-8",)).fetchall()]
-        self.assertEqual(exits, [("TP1_HALF_CLOSE", 102.0), ("STOP_LOSS", 101.0)])
+        # p10：被阶梯抬过的止损出场是保护性出场，记 TRAILING_STOP，不再记成 STOP_LOSS
+        self.assertEqual(exits, [("TP1_HALF_CLOSE", 102.0), ("TRAILING_STOP", 101.0)])
         # 剩下半仓在 +0.5R 出场，不是保本（约 100.14），更不是原始止损 98
         self.assertAlmostEqual(p["realized_pnl"], 5 * 2.0 + 5 * 1.0)
 
@@ -211,8 +212,8 @@ class PaperLadderTests(unittest.TestCase):
         self.assertAlmostEqual(pv["r_distance"], abs(p["entry"] - p["stop"]))
 
     def test_version_is_p9(self):
-        self.assertEqual(main.VERSION, "2.0.0-p9")
-        self.assertEqual(main.health()["version"], "2.0.0-p9")
+        self.assertEqual(main.VERSION, "2.0.0-p11")
+        self.assertEqual(main.health()["version"], "2.0.0-p11")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p9，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p11，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -36,7 +36,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p9"
+VERSION = "2.0.0-p11"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -254,6 +254,20 @@ def _paper_init() -> None:
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
                 id BIGSERIAL PRIMARY KEY, signal_id TEXT, event TEXT NOT NULL,
                 detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            # v2.0.0-p11：实盘持仓账本（服务自己开过仓的才记，重启/重部署后靠它 + OKX 持仓找回在管仓）
+            conn.execute("""CREATE TABLE IF NOT EXISTS live_positions (
+                id BIGSERIAL PRIMARY KEY, signal_id TEXT UNIQUE NOT NULL,
+                symbol TEXT NOT NULL, inst_id TEXT NOT NULL, side TEXT NOT NULL,
+                entry DOUBLE PRECISION NOT NULL, stop DOUBLE PRECISION NOT NULL,
+                tp1 DOUBLE PRECISION NOT NULL, tp2 DOUBLE PRECISION NOT NULL,
+                quantity DOUBLE PRECISION NOT NULL, remaining_qty DOUBLE PRECISION NOT NULL,
+                algo_ids TEXT NOT NULL, ladder_level DOUBLE PRECISION NOT NULL DEFAULT 0,
+                best_price DOUBLE PRECISION, atr DOUBLE PRECISION, r_distance DOUBLE PRECISION,
+                status TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT,
+                last_price DOUBLE PRECISION, meta_json TEXT NOT NULL DEFAULT '{}')""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS live_events (
+                id BIGSERIAL PRIMARY KEY, signal_id TEXT, event TEXT NOT NULL,
+                detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
         else:
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_signals (
                 signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
@@ -271,6 +285,20 @@ def _paper_init() -> None:
             conn.execute("""CREATE TABLE IF NOT EXISTS paper_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
                 detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            # v2.0.0-p11：实盘持仓账本（同上，SQLite 版）
+            conn.execute("""CREATE TABLE IF NOT EXISTS live_positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT UNIQUE NOT NULL,
+                symbol TEXT NOT NULL, inst_id TEXT NOT NULL, side TEXT NOT NULL,
+                entry REAL NOT NULL, stop REAL NOT NULL,
+                tp1 REAL NOT NULL, tp2 REAL NOT NULL,
+                quantity REAL NOT NULL, remaining_qty REAL NOT NULL,
+                algo_ids TEXT NOT NULL, ladder_level REAL NOT NULL DEFAULT 0,
+                best_price REAL, atr REAL, r_distance REAL,
+                status TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT,
+                last_price REAL, meta_json TEXT NOT NULL DEFAULT '{}')""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS live_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, event TEXT NOT NULL,
+                detail_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
         # 阶段 5：策略状态表（新表，不动旧表；SQLite / PostgreSQL 通用）。strategy='__halt__' 行存一键停止开仓标志
         conn.execute("""CREATE TABLE IF NOT EXISTS strategy_state (
             strategy TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT,
@@ -282,6 +310,36 @@ def _paper_event(conn: sqlite3.Connection, signal_id: str | None,
                  event: str, detail: dict[str, Any]) -> None:
     conn.execute("INSERT INTO paper_events(signal_id,event,detail_json,created_at) VALUES(?,?,?,?)",
                  (signal_id, event, json.dumps(detail, ensure_ascii=False), _now_iso()))
+
+
+# ---------------------------------------------------------------- 实盘持仓账本（v2.0.0-p11）
+# 实盘持仓只记在内存字典 _OPEN_LIVE_POSITIONS 里，重启/重部署就丢了，引擎
+# 也不监控。本版起开仓成功后写 live_positions 表，监控靠它 + OKX 持仓找回
+# 在管仓；STOP_MOVED 等实盘事件写 live_events 表，与模拟盘事件分开。
+def _live_event(conn: sqlite3.Connection, signal_id: str | None,
+                event: str, detail: dict[str, Any]) -> None:
+    conn.execute("INSERT INTO live_events(signal_id,event,detail_json,created_at) VALUES(?,?,?,?)",
+                 (signal_id, event, json.dumps(detail, ensure_ascii=False), _now_iso()))
+
+
+def _live_record_open(conn: sqlite3.Connection, signal_id: str, symbol: str, inst_id: str,
+                      side: str, entry: float, stop: float, tp1: float, tp2: float,
+                      quantity: float, algo_ids: list[str], atr: Optional[float],
+                      r_distance: float) -> None:
+    """保护单全部挂好后记一条实盘仓记录。只在 execute_live_order 成功后调用；
+    调用时外层已持有 _LIVE_LOCK，这里不再加锁。"""
+    conn.execute("""INSERT OR IGNORE INTO live_positions(
+        signal_id,symbol,inst_id,side,entry,stop,tp1,tp2,quantity,remaining_qty,
+        algo_ids,ladder_level,best_price,atr,r_distance,status,opened_at,meta_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,'OPEN',?,'{}')""", (
+        signal_id, symbol, inst_id, side, entry, stop, tp1, tp2, quantity, quantity,
+        json.dumps(list(algo_ids), ensure_ascii=False), entry, atr, r_distance, _now_iso()))
+    _OPEN_LIVE_POSITIONS[symbol] = {"instId": inst_id, "side": side, "entry": entry, "stop": stop}
+
+
+def _live_ladder_on() -> bool:
+    """LIVE_LADDER_ON 默认 1：0 关闭实盘阶梯（模拟盘阶梯用 LADDER_ON，不受影响）。"""
+    return _env_bool("LIVE_LADDER_ON", True)
 
 
 def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
@@ -336,6 +394,26 @@ def _paper_close_piece(conn: sqlite3.Connection, pos: sqlite3.Row,
     return pnl-fee
 
 
+def _wick_range(symbol: str, opened_at: str, preview_data: dict[str, Any]) -> tuple[Optional[float], Optional[float]]:
+    """v2.0.0-p10：上次检查以来（或开仓以来）所有已收盘 1m K 线的最高/最低价，抓两次取价之间的影线。
+
+    引擎每 60 秒才取一次最新价，影线打到止损或冲到 1R 又掉回来都看不到；而实盘的止损单在交易所里，
+    影线一碰就成交。模拟盘不抓影线就比实盘乐观。已看过的 1m 起点记在 preview_json 的 wick_since。
+    取不到数据就返回 (None, None)，引擎退回只看最新价（和 p9 一样）。"""
+    try:
+        since = preview_data.get("wick_since")
+        if since is None:
+            t0 = datetime.fromisoformat(opened_at).timestamp() * 1000
+            since = (int(t0) // 60000 + 1) * 60000  # 开仓那一分钟不算（入场价之前的行情）
+        rows = [b for b in market_router.cached_candles(symbol, "1m", 300, ttl=20) if b["time"] >= since]
+        if not rows:
+            return None, None
+        preview_data["wick_since"] = rows[-1]["time"] + 60000
+        return max(float(b["high"]) for b in rows), min(float(b["low"]) for b in rows)
+    except Exception:
+        return None, None
+
+
 def _paper_engine_cycle() -> dict[str, Any]:
     """Simulated position manager. It never calls exchange order APIs."""
     with _PAPER_LOCK:
@@ -364,9 +442,15 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
                 preview_data=json.loads(pos["preview_json"] or "{}")
             except (ValueError, TypeError):
                 preview_data={}
-            # 阶段 4：记录持仓期间见过的最高/最低价，复盘算最大浮盈/浮亏
-            preview_data["seen_high"]=max(_f(preview_data.get("seen_high"), float(pos["entry"])), price)
-            preview_data["seen_low"]=min(_f(preview_data.get("seen_low"), float(pos["entry"])), price)
+            # v2.0.0-p10：抓两次取价之间的 1m 影线（WICK_CHECK=false 关闭，退回只看最新价）
+            wick_hi = wick_lo = None
+            if _env_bool("WICK_CHECK", True):
+                wick_hi, wick_lo = _wick_range(pos["symbol"], pos["opened_at"], preview_data)
+            hi = max(price, wick_hi) if wick_hi is not None else price
+            lo = min(price, wick_lo) if wick_lo is not None else price
+            # 阶段 4：记录持仓期间见过的最高/最低价，复盘算最大浮盈/浮亏（p10 起含 1m 影线）
+            preview_data["seen_high"]=max(_f(preview_data.get("seen_high"), float(pos["entry"])), hi)
+            preview_data["seen_low"]=min(_f(preview_data.get("seen_low"), float(pos["entry"])), lo)
             # v2.0.0-p9：1R = 开仓止损距离。已存的直接用；缺失时按
             # atr_stop_mult × atr > |entry - 当前止损| 的顺序补（老仓
             # 止损从没动过，当前止损就是原始止损），补进 preview 后
@@ -384,13 +468,15 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
             conn.execute("UPDATE paper_positions SET preview_json=? WHERE id=?",
                          (json.dumps(preview_data, ensure_ascii=False), pos["id"]))
             stop=float(pos["stop"]); tp1_done=bool(pos["tp1_done"])
-            stop_hit = price <= stop if side=="LONG" else price >= stop
-            tp1_hit = price >= pos["tp1"] if side=="LONG" else price <= pos["tp1"]
-            tp2_hit = price >= pos["tp2"] if side=="LONG" else price <= pos["tp2"]
+            # 同一段时间里影线既碰到止损又碰到止盈，顺序未知：保守按止损优先（与回测一致）
+            stop_hit = (price <= stop or lo <= stop) if side=="LONG" else (price >= stop or hi >= stop)
+            tp1_hit = hi >= pos["tp1"] if side=="LONG" else lo <= pos["tp1"]
+            tp2_hit = hi >= pos["tp2"] if side=="LONG" else lo <= pos["tp2"]
             if stop_hit:
                 # 价格已越过止损时按实际看到的更差价格成交，不假设能成交在止损价
                 fill = min(stop, price) if side=="LONG" else max(stop, price)
-                name = "TRAILING_STOP" if tp1_done and preview_data.get("risk_model")=="v2" else "STOP_LOSS"
+                # 止损被阶梯/跟踪抬过（ladder_level）的出场是保护性出场，不再记成“止损亏损”
+                name = "TRAILING_STOP" if (tp1_done and preview_data.get("risk_model")=="v2") or preview_data.get("ladder_level") else "STOP_LOSS"
                 _paper_close_piece(conn,pos,float(pos["remaining_qty"]),fill,name)
                 conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
                 actions.append({"signal_id":pos["signal_id"],"action":name,"exit":fill})
@@ -418,12 +504,14 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
             # 梯价和跟踪价里更有利的那个；TP1/TP2 价格与触发逻辑不动。
             new_stop=stop; ladder_r=None
             if r and r>0:
-                new_stop, ladder_r = risk_engine.ladder_stop(side, entry, stop, price, r)
+                new_stop, ladder_r = risk_engine.ladder_stop(side, entry, stop, price, r, best=(hi if side=="LONG" else lo))
+                if ladder_r is not None:
+                    preview_data["ladder_level"]=max(_f(preview_data.get("ladder_level"), 0.0), ladder_r)
             atr=_f(preview_data.get("atr"))
             trail_ran=False
             if tp1_done and preview_data.get("risk_model")=="v2" and atr:
                 trail_stop, best = risk_engine.trail_stop(side, entry, stop,
-                    _f(preview_data.get("best_price"), entry), price, atr)
+                    _f(preview_data.get("best_price"), entry), (hi if side=="LONG" else lo), atr)
                 preview_data["best_price"]=best
                 trail_ran=True
                 new_stop = max(new_stop, trail_stop) if side=="LONG" else min(new_stop, trail_stop)
@@ -435,12 +523,169 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
                     detail["ladder_r"]=ladder_r
                 _paper_event(conn,pos["signal_id"],"STOP_MOVED",detail)
                 actions.append({"signal_id":pos["signal_id"],"action":"STOP_MOVED","stop":new_stop})
-            elif trail_ran:
+            elif trail_ran or ladder_r is not None:
                 # 跟踪跑了但止损没动：best_price 仍要落库
                 conn.execute("UPDATE paper_positions SET preview_json=? WHERE id=?",
                              (json.dumps(preview_data, ensure_ascii=False), pos["id"]))
         conn.commit()
     return {"ok":True,"mode":"paper","prices":prices,"actions":actions,"source_ok":not trend_errors,"source_error":"; ".join(trend_errors) or None,"checked_at":_now_iso()}
+
+
+_LIVE_LADDER_STATE: dict[str, Any] = {"running": False, "last_run": None,
+                                       "last_ok": None, "last_error": None, "last_actions": []}
+
+
+def _live_ladder_cycle() -> dict[str, Any]:
+    """实盘阶梯保护监控（v2.0.0-p11）：每 60 秒随模拟盘引擎一起跑。
+
+    只动真格的条件：实盘开关开着且 DRY_RUN=false。开关关着或 DRY_RUN=true
+    时绝不碰 OKX（连 amend 也不调），直接返回。监控里任何异常都只记错误
+    返回，不把引擎线程带死。halt（停止新开仓）只拦开新单，不拦保护性移止损。
+    """
+    _paper_init()
+    if not _live_ladder_on():
+        return {"ok": True, "live_ladder_on": False, "actions": []}
+    st = _live_trading_status()
+    if not st.get("live_trading"):
+        return {"ok": True, "live_ladder_on": True, "live": False,
+                "reason": st.get("reason"), "actions": []}
+    try:
+        with _LIVE_LOCK:
+            return _live_ladder_cycle_locked()
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "actions": []}
+
+
+def _live_ladder_cycle_locked() -> dict[str, Any]:
+    """监控本体：调用时外层已持有 _LIVE_LOCK（与开仓、紧急平仓共用一把锁）。"""
+    actions: list[dict[str, Any]] = []
+    with _paper_connect() as conn:
+        rows = conn.execute("SELECT * FROM live_positions WHERE status='OPEN'").fetchall()
+        records = {r["symbol"]: dict(r) for r in rows[:5]}  # 实盘最多 5 个仓
+    pos = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+    if pos.get("code") != "0":
+        return {"ok": False, "error": "读取 OKX 持仓失败：" + _okx_err(pos), "actions": actions}
+    okx_pos: dict[str, dict[str, Any]] = {}
+    for x in pos.get("data", []) or []:
+        try:
+            if abs(float(x.get("pos") or 0)) > 0:
+                okx_pos[x.get("instId")] = x
+        except (TypeError, ValueError):
+            continue
+    al = _okx_call("GET", "/api/v5/trade/orders-algo-pending", {"ordType": "oco", "instType": "SWAP"})
+    if al.get("code") != "0":
+        return {"ok": False, "error": "读取未结 OCO 失败：" + _okx_err(al), "actions": actions}
+    okx_algos: dict[str, list[dict[str, Any]]] = {}
+    for a in al.get("data", []) or []:
+        if a.get("algoId"):
+            okx_algos.setdefault(a.get("instId"), []).append(a)
+    # OKX 上有但表里没有的仓：不是服务开的，一律跳过并记日志，绝不动。
+    for inst in okx_pos:
+        if inst not in {r["inst_id"] for r in records.values()}:
+            actions.append({"action": "skipped_unknown_live_position", "instId": inst})
+    tickers: dict[str, Any] = {}
+    try:
+        tickers = market_router.get_tickers(force=True)
+    except Exception:
+        tickers = {}  # 没价就只做对账，不跑阶梯
+    with _paper_connect() as conn:
+        for symbol, rec in records.items():
+            inst = rec["inst_id"]
+            side = rec["side"]
+            xp = okx_pos.get(inst)
+            algos = okx_algos.get(inst, [])
+            # 仓已平：持仓没了或 OCO 全没了 → 标 CLOSED。OCO 没了但持仓还在
+            # 是裸仓，只记警告（没有 OCO 可改，也没法再保护），请人工核对。
+            if xp is None or not algos:
+                if xp is not None:
+                    actions.append({"action": "closed_no_protection_left", "symbol": symbol,
+                                    "warning": "OCO 保护单全没了但持仓还在（裸仓），请立刻到 OKX 手动核对"})
+                conn.execute("UPDATE live_positions SET status='CLOSED',closed_at=? WHERE id=?",
+                             (_now_iso(), rec["id"]))
+                _OPEN_LIVE_POSITIONS.pop(symbol, None)
+                actions.append({"action": "marked_closed", "symbol": symbol})
+                continue
+            # 重启后找回在管仓：内存字典丢了就按表记录补回来
+            if symbol not in _OPEN_LIVE_POSITIONS:
+                _OPEN_LIVE_POSITIONS[symbol] = {"instId": inst, "side": side,
+                                                "entry": float(rec["entry"]), "stop": float(rec["stop"])}
+            try:
+                meta = json.loads(rec.get("meta_json") or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            remaining = abs(float(xp.get("pos") or 0))
+            try:
+                opened_algos = json.loads(rec.get("algo_ids") or "[]")
+            except (ValueError, TypeError):
+                opened_algos = []
+            # TP1 触发判断：剩余张数减少，或 OCO 张数比开仓时少了（TP1 那张已成交消失）
+            tp1_done = bool(meta.get("tp1_done"))
+            if remaining < float(rec["remaining_qty"]) - 1e-9 or len(algos) < len(opened_algos):
+                tp1_done = True
+            meta["tp1_done"] = tp1_done
+            price = _f((tickers.get(symbol) or {}).get("last"))
+            entry, stop = float(rec["entry"]), float(rec["stop"])
+            if not price or not math.isfinite(price) or price <= 0:
+                # 没价：只更新剩余张数/TP1 标记，不跑阶梯
+                conn.execute("UPDATE live_positions SET remaining_qty=?, meta_json=? WHERE id=?",
+                             (remaining, json.dumps(meta, ensure_ascii=False), rec["id"]))
+                actions.append({"signal_id": rec["signal_id"], "action": "skipped_no_price"})
+                continue
+            # best 价用最新价和 1m 影线高低里更有利的那个（与模拟盘 p10 一致）
+            wick_hi = wick_lo = None
+            if _env_bool("WICK_CHECK", True):
+                wick_state = {"wick_since": meta.get("wick_since")}
+                wick_hi, wick_lo = _wick_range(symbol, rec["opened_at"], wick_state)
+                if wick_state.get("wick_since") is not None:
+                    meta["wick_since"] = wick_state["wick_since"]
+            hi = max(price, wick_hi) if wick_hi is not None else price
+            lo = min(price, wick_lo) if wick_lo is not None else price
+            best = hi if side == "LONG" else lo
+            r = _f(rec.get("r_distance")) or abs(entry - stop)
+            new_stop, ladder_r = risk_engine.ladder_stop(side, entry, stop, price, r, best=best)
+            best_price = _f(rec.get("best_price"), entry)
+            if tp1_done:
+                atr = _f(rec.get("atr"))
+                if atr:
+                    trail_stop, best_price = risk_engine.trail_stop(side, entry, stop, best_price, best, atr)
+                    new_stop = max(new_stop, trail_stop) if side == "LONG" else min(new_stop, trail_stop)
+            else:
+                best_price = max(best_price, best) if side == "LONG" else min(best_price, best)
+            ladder_level = _f(rec.get("ladder_level"), 0.0)
+            if ladder_r is not None:
+                ladder_level = max(ladder_level, ladder_r)
+            base_update = (remaining, best_price, ladder_level, json.dumps(meta, ensure_ascii=False), price)
+            if new_stop == stop:
+                conn.execute("UPDATE live_positions SET remaining_qty=?, best_price=?, ladder_level=?, meta_json=?, last_price=? WHERE id=?",
+                             (*base_update, rec["id"]))
+                continue
+            # 改止损只用原地修改，不撤单重挂。全部 OCO 都改；一张失败就全当失败，
+            # 保留旧止损下轮重试（已改的那张下轮会再改到同一价，幂等）。
+            tick = market_router.instrument_size_rules(symbol)["tickSz"]
+            amended, errs = [], []
+            for a in algos:
+                rr = _okx_call("POST", "/api/v5/trade/amend-algos", body={
+                    "instId": inst, "algoId": a["algoId"],
+                    "newSlTriggerPx": _fmt_px(new_stop, tick)})
+                if _okx_ok(rr):
+                    amended.append(a["algoId"])
+                else:
+                    errs.append(_okx_err(rr))
+            if errs:
+                conn.execute("UPDATE live_positions SET remaining_qty=?, best_price=?, ladder_level=?, meta_json=?, last_price=? WHERE id=?",
+                             (*base_update, rec["id"]))
+                actions.append({"signal_id": rec["signal_id"], "action": "amend_failed",
+                                "error": "; ".join(errs), "amended": amended})
+                continue
+            conn.execute("UPDATE live_positions SET stop=?, remaining_qty=?, best_price=?, ladder_level=?, meta_json=?, last_price=? WHERE id=?",
+                         (new_stop, *base_update, rec["id"]))
+            _live_event(conn, rec["signal_id"], "STOP_MOVED",
+                        {"symbol": symbol, "side": side, "from": stop, "to": new_stop, "price": price,
+                         "ladder_r": ladder_r, "algoIds": amended, "tp1_done": tp1_done})
+            _OPEN_LIVE_POSITIONS[symbol]["stop"] = new_stop
+            actions.append({"signal_id": rec["signal_id"], "action": "STOP_MOVED", "stop": new_stop})
+        conn.commit()
+    return {"ok": True, "actions": actions}
 
 
 def _tunable_params() -> dict[str, float]:
@@ -869,11 +1114,26 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
                         sent=True, emergency_closed=(cp.get("code") == "0"),
                         emergency_close_error=None if cp.get("code") == "0" else _okx_err(cp),
                         ord_id=ord_id)
+        # v2.0.0-p11：保护单全部挂好后记一条实盘仓记录（监控靠它找回在管仓）。
+        # 表写失败不影响已成交的仓（仓已在 OKX 上受保护），只记下错误请人工核对；
+        # 注意：记录丢了的仓监控会当成“表里没有”而跳过，永远不会被阶梯保护。
+        record_error = None
+        try:
+            _paper_init()
+            with _paper_connect() as conn:
+                _live_record_open(conn, signal_id, symbol, inst, preview["side"], avg_px,
+                                  float(preview["stop"]), float(preview["tp1"]), float(preview["tp2"]),
+                                  filled, algo_ids, _f(preview.get("atr")),
+                                  abs(avg_px - float(preview["stop"])))
+                conn.commit()
+        except Exception as exc:
+            record_error = f"{type(exc).__name__}: {exc}"
         return {"executed": True, "sent_to_exchange": True, "live_trading": True,
                 "exchange": "OKX", "instId": inst, "side": preview["side"], "ord_id": ord_id,
                 "filled_contracts": filled, "avg_fill_price": avg_px, "entry_fee_usdt": fee_paid, "leverage": lever,
                 "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
                 "algo_ids": algo_ids, "okx_demo": _env_bool("OKX_DEMO", False),
+                "live_position_recorded": record_error is None, "live_record_error": record_error,
                 "reason": "实盘已开仓并挂好止损/止盈"}
     except Exception as exc:
         return fail(f"实盘下单异常：{type(exc).__name__}: {exc}。请到 OKX 手动核对持仓和保护单。", sent=True)
@@ -1207,6 +1467,15 @@ def _engine_loop() -> None:
         except Exception as exc:  # 引擎出错不能把线程带死
             _ENGINE_STATE.update(last_ok=False, last_error=f"{type(exc).__name__}: {exc}")
         _ENGINE_STATE["last_run"] = _now_iso()
+        # v2.0.0-p11：实盘阶梯保护监控随模拟盘一起跑；监控内部已做开关/
+        # DRY_RUN 门禁和异常兜底，这里再包一层，绝不能把线程带死。
+        try:
+            lres = _live_ladder_cycle()
+            _LIVE_LADDER_STATE.update(last_ok=bool(lres.get("ok")), last_error=lres.get("error"),
+                                      last_actions=lres.get("actions", []))
+        except Exception as exc:
+            _LIVE_LADDER_STATE.update(last_ok=False, last_error=f"{type(exc).__name__}: {exc}")
+        _LIVE_LADDER_STATE["last_run"] = _now_iso()
         time.sleep(interval)
 
 
@@ -1252,6 +1521,8 @@ def _compute_health() -> dict[str, Any]:
             "risk_engine": {"name": "v2.0-phase2", "enabled": risk_engine.enabled(), "applies_to": "paper"},
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
+            "live_ladder": dict(_LIVE_LADDER_STATE),
+            "live_ladder_on": _live_ladder_on(),
             "strategy_lab": {"name": "v2.0-phase5", "enabled": _env_bool("STRATEGY_LAB", True),
                              "running": _LAB["running"], "last_scan": _LAB["last_scan"], "last_error": _LAB["last_error"]},
             "entries_halted": _ENTRIES_HALTED,
@@ -1465,8 +1736,10 @@ def _log_gate_reject(signal_id: str, symbol: str, direction: str, gate: dict[str
 def risk_status() -> dict[str, Any]:
     """阶段 2：模拟盘当前风险占用与限制（只读）。"""
     try:
+        limits = dict(risk_engine.config())
+        limits["live_ladder_on"] = 1.0 if _live_ladder_on() else 0.0
         return {"ok": True, "enabled": risk_engine.enabled(), "applies_to": "paper",
-                "state": _risk_state(), "limits": risk_engine.config()}
+                "state": _risk_state(), "limits": limits}
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1573,7 +1846,7 @@ def review_validate(payload: dict = Body(...), x_admin_token: Optional[str] = He
         return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
     param = (payload or {}).get("param")
     value = _f((payload or {}).get("suggested"))
-    bounds = review_engine.TUNABLE.get(param) if isinstance(param, str) else None
+    bounds = ({**review_engine.TUNABLE, **review_engine.LADDER_VALIDATE}.get(param)) if isinstance(param, str) else None
     if not bounds or value is None or not bounds[0] <= value <= bounds[1]:
         return JSONResponse(status_code=400, content={"ok": False, "reason": "参数名或数值超出允许范围"})
     with _BACKTEST_LOCK:

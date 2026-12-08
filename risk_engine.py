@@ -57,6 +57,11 @@ def config() -> dict[str, float]:
         "max_stop_pct": _env("MAX_STOP_PCT", 8.0, 0.5, 30),
         "trail_atr_mult": _env("TRAIL_ATR_MULT", 2.0, 0.5, 10),
         "slippage_per_side": _env("SLIPPAGE_PER_SIDE", 0.0002, 0, 0.01),
+        # v2.0.0-p10：浮盈保护阶梯参数化（默认值 = p9 的 0.5R 保本 / 1R 锁 +0.5R），可关闭、可回测对照
+        "ladder_on": _env("LADDER_ON", 1.0, 0, 1),
+        "ladder_be_r": _env("LADDER_BE_R", 0.5, 0.2, 2.0),
+        "ladder_lock_r": _env("LADDER_LOCK_R", 1.0, 0.3, 3.0),
+        "ladder_lock_profit_r": _env("LADDER_LOCK_PROFIT_R", 0.5, 0.1, 2.0),
         "max_portfolio_risk_pct": _env("PORTFOLIO_MAX_RISK_PCT", 12.0, 0, 100),
         "max_side_risk_pct": _env("SAME_SIDE_MAX_RISK_PCT", 8.0, 0, 100),
         "max_daily_loss_pct": _env("DAILY_MAX_LOSS_PCT", 8.0, 0, 100),
@@ -120,33 +125,37 @@ def trail_stop(side: str, entry: float, stop: float, best: float, price: float,
 
 
 def ladder_stop(side: str, entry: float, stop: float, price: float,
-                r: float) -> tuple[float, Optional[float]]:
-    """v2.0.0-p9 浮盈保护阶梯。返回 (阶梯止损价, 触发档位或 None)。
+                r: float, best: Optional[float] = None) -> tuple[float, Optional[float]]:
+    """浮盈保护阶梯（p9 引入，p10 改为按“最高浮盈”触发并参数化）。返回 (阶梯止损价, 触发档位或 None)。
 
-    f = 浮盈 / 1R（R 为开仓止损距离）。f >= 0.5 → 保本（含成本）；
-    f >= 1.0 → 锁定 +0.5R（不低于保本价）。止损只朝有利方向移动；
-    不到 0.5R 返回原止损。TP1 之前也跑，不依赖 tp1_done / risk_model，
-    所以 v1.9.5 时开的老仓（没有 risk_model）同样受保护。
-    阈值带 1e-9 容差：tp1-entry 的浮点结果可能比存的 R 小约 1e-15，
-    不加容差会在恰好 1R 处掉进 0.5 档（v1.9.3 修 RR 的同类问题）。
+    f = 最大浮盈 / 1R（R 为开仓止损距离）。最大浮盈取 price 与 best（持仓期间见过的最有利价，
+    LONG 为最高价、SHORT 为最低价，来自 1m K 线的影线）里更有利的那个：引擎每 60 秒才取一次价，
+    影线冲到 1R 又掉回来，用现价算 f 会漏掉这一档。
+    f >= ladder_be_r（默认 0.5）→ 保本（含成本）；f >= ladder_lock_r（默认 1.0）→ 锁定
+    ladder_lock_profit_r（默认 +0.5R，且不低于保本价）。止损只朝有利方向移动；
+    LADDER_ON=0 时不动。TP1 之前也跑，不依赖 tp1_done / risk_model，老仓同样受保护。
+    阈值带 1e-9 容差：tp1-entry 的浮点结果可能比存的 R 小约 1e-15（同 v1.9.3 修 RR 的问题）。
     """
-    if not r or not math.isfinite(r) or r <= 0 or entry <= 0:
+    c = config()
+    if c["ladder_on"] < 0.5 or not r or not math.isfinite(r) or r <= 0 or entry <= 0:
         return stop, None
+    be_r, lock_r = c["ladder_be_r"], c["ladder_lock_r"]
+    lock_p = min(c["ladder_lock_profit_r"], lock_r * 0.9)  # 锁盈位必须明显低于触发位，否则一触发就被打掉
     cost = cost_rate()
     if side == "LONG":
-        f = (price - entry) / r
+        f = (max(price, best if best is not None else price) - entry) / r
         be = entry * (1 + cost) / (1 - cost)
-        if f >= 1.0 - 1e-9:
-            return max(stop, be, entry + 0.5 * r), 1.0
-        if f >= 0.5 - 1e-9:
-            return max(stop, be), 0.5
+        if f >= lock_r - 1e-9:
+            return max(stop, be, entry + lock_p * r), lock_r
+        if f >= be_r - 1e-9:
+            return max(stop, be), be_r
         return stop, None
-    f = (entry - price) / r
+    f = (entry - min(price, best if best is not None else price)) / r
     be = entry * (1 - cost) / (1 + cost)
-    if f >= 1.0 - 1e-9:
-        return min(stop, be, entry - 0.5 * r), 1.0
-    if f >= 0.5 - 1e-9:
-        return min(stop, be), 0.5
+    if f >= lock_r - 1e-9:
+        return min(stop, be, entry - lock_p * r), lock_r
+    if f >= be_r - 1e-9:
+        return min(stop, be), be_r
     return stop, None
 
 
