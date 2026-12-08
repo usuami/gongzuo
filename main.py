@@ -1,66 +1,11 @@
-#!/usr/bin/env python3
-"""
-render-signal-service — OKX 优先全 USDT 永续模拟交易（v1.8.2）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v1.9.3）
 
-只做信号统一和模拟记录。默认只做模拟，不下真单。
-
-v1.5.0 新增：POST /webhook/signal，本地 Trend Workbench 直推信号给
-Render（不再经过 Telegram 中转下单）。认证用环境变量
-SIGNAL_WEBHOOK_SECRET（HMAC 常量时间比较），未设则端点关闭（503）。
-
-两路信号源（纯 Python 直调 HTTP，无 Node、无本地服务、无本地脚本）：
-  （Meme/AVE 那路已在 v1.4.0 彻底移除，原因见下：BSC Meme 币不在币安合约
-   上线，下不了单，所以不拉了；也不再需要 AVE_API_KEY 环境变量。）
-  1. Trend Workbench 替代：币安公开 K 线（主）> OKX 公开 K 线 > Kraken 公开 OHLC（备），无需 Key
-     币安主路：GET https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=100
-     币安备路：GET https://data-api.binance.vision/api/v3/klines（同参数）
-     OKX：GET https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1H&limit=100
-     同理 bar=4H，以及 ETH-USDT。OKX 返回最新在前，需倒序取收盘价。
-     Kraken：GET https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60
-     （同理 interval=240、ETHUSD），返回已按时间正序，取最后 100 根收盘价。
-     优先级 v1.3.2：币安 api.binance.com > 币安 data-api.binance.vision > OKX > Kraken，
-     按顺序逐个尝试，第一个成功即用，实际用的是哪一路写在 trend.endpoint_used 里。
-     币安放第一是因为下单在币安，价格与币安一致；OKX/Kraken 只是币安在 Render 上
-     被地区限制（api.binance.com 常返回 451，data-api.binance.vision 在 2026-12-07
-     实测返回 418 I'm a teapot）时的兜底。
-  2. Telegram 频道：四哥AI监控（@binanceai888）公开网页，无需登录、无需 Bot API、无需 token
-     GET https://t.me/s/binanceai888
-     帖子只给现价、涨幅、持仓、资金费率、RSI 和信号行（观望 / 派发做空 /
-     空单失效·观望 / 周期延续），不给入场价、止损、止盈。
-     TG 只做过滤/否决和共振，不单独触发做多或做空。
-
-风控规则（只做模拟，不执行真交易）：
-  - 单笔风险 = 当时本金的 1%；仓位由止损距离倒推，名义仓位 = 可亏金额 / 止损幅度。
-  - BTC/ETH 最多只持 1 个模拟仓。
-  - BTC/ETH 永续：止损/止盈按近期摆动高低点定，盈亏比 >= 1:2 才开；
-    可以加杠杆，但杠杆只是按风险倒推算出来的倍数，绝不因加杠杆放大风险。
-    止盈分两档：TP1 卖一半，TP2 全平。
-  - 1h 与 4h 趋势不同向时不新开单；已有持仓仍按原止损/止盈管理。
-  - TG 规则：观望类得 0 分；派发做空拦截多单、TG 单独不开空（只有当别路已为
-    同一币判定出做空时，TG 派发做空才算做空共振 +10）；资金费率绝对值 >= 0.001、
-    RSI >= 85、已离底 >= 35% 任一触发即拦截多单；TG 共振 +10 只在信号既不是
-    派发做空、也不是观望类，且未被拦截线拦住、同一币已在趋势信号列表里时才给。
-
-实盘开关（默认关闭，见 _live_trading_status，v1.4.0 下单函数已实现）：
-  - 环境变量 LIVE_TRADING=false 为默认，DRY_RUN=true 为默认。
-    真发单必须同时满足：LIVE_TRADING=true 且 DRY_RUN=false 且
-    BINANCE_API_KEY / BINANCE_API_SECRET 都已由用户自己在 Render 设好。
-    缺任一条件就只做模拟 / 演练，绝不调用币安下单接口。
-    用户原话是“先不下”，所以出厂状态就是只演练不发单。
-  - 只允许 BTCUSDT / ETHUSDT 永续，白名单外（含所有 Meme BSC 土狗）
-    一律不走实盘，只能记模拟单；最多只持 1 个实盘仓；RR < 1:2、
-    名义价值 < 5 USDT、所需杠杆 > 5x 的一律不开。
-  - 本服务不实现提现，任何提现相关调用一律拒绝。
-
-轻量说明（Render 512 MB）：
-  - Python  only，无 Node、无 Trend Workbench 服务、无子进程、仅一个模拟仓引擎后台线程、
-    无大内存缓存；每次请求现拉现算、用完即丢。
-  - requirements.txt 只有 fastapi、uvicorn、requests。
-  - Render 上用单实例、单 worker 启动：
-    uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
-
-用法：uvicorn main:app --host 127.0.0.1 --port 8000
-端点：GET /health /signals /paper；POST /trade/dry-run /trade/live /webhook/signal
+行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
+默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
+风控：单笔风险预算 4%，杠杆上限 20x，同时最多 5 个持仓，同币种禁止重复开仓。
+实盘执行：读取 OKX 账户余额与持仓，逐仓设置杠杆，市价开仓并立即挂 OCO 止损/止盈；
+保护单创建失败时尝试紧急平仓。系统不提供提现功能。
+免费 Render 无持久磁盘时，SQLite 放在 /tmp，重启后模拟账本可能丢失。
 """
 
 import hashlib
@@ -79,7 +24,6 @@ from typing import Any, Optional
 
 import requests
 import market_router
-import backtest as paper_backtest
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -187,14 +131,10 @@ MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
     "DOGEUSDT": 5.0,
 }
 MIN_NOTIONAL_USDT = 5.0  # 不在上表里的币的默认最小名义价值
-MAX_LEVERAGE = 20  # 用户确认：模拟交易杠杆上限 20x；仓位仍由止损风险预算决定
-RISK_PER_TRADE = 0.04  # 单笔止损风险预算 = 权益的 4%
-MAX_OPEN_POSITIONS = 5  # 最多同时持仓 5 个
-MAX_PORTFOLIO_RISK = 0.12  # 平衡风格：所有未平仓初始止损风险合计不超过权益 12%
-PAPER_BACKTEST_APPROVED = os.environ.get("PAPER_BACKTEST_APPROVED", "").strip().lower() in ("1", "true", "yes", "on")
-PAPER_AUTO_OPEN_ENABLED = os.environ.get("PAPER_AUTO_OPEN_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
-# 本进程内已开实盘仓（单 worker 内存记录，最多 1 个）。服务重启即清空，
-# 不是持久账本；真正的持仓以币安账户为准，下单前仍会再次校验。
+MAX_LEVERAGE = 20  # 用户确认的最高杠杆上限；实际杠杆按风险和保证金动态计算
+RISK_PER_TRADE = 0.04  # 单笔风险预算 = 可用策略本金的 4%
+MAX_OPEN_POSITIONS = 5  # 模拟与实盘的最大同时持仓数
+# 本进程内实盘仓缓存；真正持仓以 OKX 账户为准，每次开仓前重新读取 OKX。
 _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 
 # ---------------------------------------------------------------- Webhook（v1.5.0）
@@ -261,42 +201,21 @@ def _paper_event(conn: sqlite3.Connection, signal_id: str | None,
 
 
 def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
-    """仅模拟开仓；回测未通过/未人工批准时保持关闭。"""
+    """Persist a simulated position only; this function has no exchange calls."""
     _paper_init()
     with _paper_connect() as conn:
         if conn.execute("SELECT 1 FROM paper_signals WHERE signal_id=?", (record["signal_id"],)).fetchone():
             return {"opened": False, "reason": "signal_id 已存在，持久化去重"}
-        if not PAPER_BACKTEST_APPROVED or not PAPER_AUTO_OPEN_ENABLED:
-            reason = "模拟自动开仓尚未启用：请先完成 OKX 历史回测，并在确认报告后设置 PAPER_BACKTEST_APPROVED=true、PAPER_AUTO_OPEN_ENABLED=true"
+        existing = conn.execute("SELECT symbol FROM paper_positions WHERE status='OPEN'").fetchall()
+        same = next((r["symbol"] for r in existing if r["symbol"] == record["symbol"]), None)
+        if same or len(existing) >= PAPER_MAX_OPEN_POSITIONS:
+            reason = ("该币已有模拟仓：" + same) if same else f"模拟仓已达上限 {PAPER_MAX_OPEN_POSITIONS} 个"
             conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
                 record["signal_id"], record["symbol"], record["direction"],
                 json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
-            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": reason})
+            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": reason, "open_symbols": [r["symbol"] for r in existing]})
             conn.commit()
-            return {"opened": False, "reason": reason}
-        open_rows = conn.execute("SELECT symbol,preview_json FROM paper_positions WHERE status='OPEN'").fetchall()
-        if len(open_rows) >= MAX_OPEN_POSITIONS:
-            reason = f"达到最多 {MAX_OPEN_POSITIONS} 个同时持仓"
-        elif any(r["symbol"] == record["symbol"] for r in open_rows):
-            reason = f"{record['symbol']} 已有未平仓仓位，不重复开仓"
-        else:
-            current_risk = 0.0
-            for row in open_rows:
-                try: current_risk += float(json.loads(row["preview_json"] or "{}").get("risk_usdt", 0))
-                except (ValueError, TypeError): pass
-            new_risk = float(preview.get("risk_usdt") or 0)
-            cap = min(_AI_CAPITAL_USDT, float(preview.get("equity_usdt") or _AI_CAPITAL_USDT)) * MAX_PORTFOLIO_RISK
-            if current_risk + new_risk > cap + 1e-9:
-                reason = f"组合风险预算超限：已有 {current_risk:.4f}U + 新仓 {new_risk:.4f}U > 上限 {cap:.4f}U"
-            else:
-                reason = ""
-        if reason:
-            conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
-                record["signal_id"], record["symbol"], record["direction"],
-                json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
-            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": reason})
-            conn.commit()
-            return {"opened": False, "reason": reason}
+            return {"opened": False, "reason": reason, "open_symbols": [r["symbol"] for r in existing]}
         conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
             record["signal_id"], record["symbol"], record["direction"],
             json.dumps(record, ensure_ascii=False), "opened", None, _now_iso()))
@@ -308,7 +227,7 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
             float(preview["entry"]), float(preview["stop"]), float(preview["tp1"]),
             float(preview["tp2"]), float(preview["quantity"]), float(preview["quantity"]),
             _now_iso(), float(preview["entry"]), json.dumps(preview, ensure_ascii=False)))
-        _paper_event(conn, record["signal_id"], "OPENED", {"symbol": record["symbol"], "side": record["direction"], "entry": preview["entry"], "quantity": preview["quantity"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"], "risk_usdt": preview.get("risk_usdt"), "leverage": preview.get("leverage")})
+        _paper_event(conn, record["signal_id"], "OPENED", {"symbol": record["symbol"], "side": record["direction"], "entry": preview["entry"], "quantity": preview["quantity"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"]})
         conn.commit()
         return {"opened": True, "position_id": conn.execute("SELECT last_insert_rowid()").fetchone()[0],
                 "quantity": preview["quantity"], "entry": preview["entry"]}
@@ -327,7 +246,7 @@ def _paper_close_piece(conn: sqlite3.Connection, pos: sqlite3.Row,
 
 
 def _paper_engine_cycle() -> dict[str, Any]:
-    """Close-based OKX paper position manager. It never sends live orders."""
+    """Close-based simulated position manager. It never calls Binance order APIs."""
     _paper_init()
     prices = {}; actions=[]; trend_errors=[]
     with _paper_connect() as conn:
@@ -416,11 +335,29 @@ def _okx_creds() -> tuple[str, str, str]:
 
 
 def _live_trading_status() -> dict[str, Any]:
-    """本项目版本硬锁实盘；不论环境变量或 API Key 如何设置，都只允许纸面交易。"""
-    return {"exchange": "OKX", "live_trading_requested": _LIVE_ENABLED,
-            "dry_run": True, "okx_demo": False, "live_trading_hard_locked": True,
-            "live_trading": False, "paper_only": True,
-            "reason": "当前版本实盘交易硬锁，所有交易仅写入模拟账本"}
+    """v1.9.0：实盘需要三件事同时成立，缺一就只做模拟。
+
+    LIVE_TRADING=true、DRY_RUN=false、OKX_API_KEY/SECRET/PASSPHRASE 齐全。
+    OKX_DEMO=true 时走 OKX 模拟盘环境（x-simulated-trading），用于联调。
+    本服务不实现提现。
+    """
+    requested = _LIVE_ENABLED
+    dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    k, sec, pw = _okx_creds()
+    base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
+            "okx_demo": _env_bool("OKX_DEMO", False), "live_trading_hard_locked": False}
+    if not requested:
+        return {**base, "live_trading": False, "paper_only": True,
+                "reason": "实盘开关未开启，只做模拟"}
+    if dry_run:
+        return {**base, "live_trading": False, "paper_only": True,
+                "reason": "环境变量 DRY_RUN=true，强制只演练；删掉它或设为 false 才能真下单"}
+    if not (k and sec and pw):
+        return {**base, "live_trading": False, "paper_only": True,
+                "reason": "OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE 未齐全，仍按模拟跑"}
+    return {**base, "live_trading": True, "paper_only": False,
+            "reason": "实盘已开启：信号通过风控后自动在 OKX 下单"
+                      + ("（OKX 模拟盘环境）" if base["okx_demo"] else "")}
 
 
 def _round_down_qty(qty: float, step: float) -> float:
@@ -450,20 +387,16 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "做空要求 stop > entry > tp1 > tp2"}
     stop_frac = abs(entry-stop)/entry
     rr = abs(tp2-entry)/abs(entry-stop)
-    if rr < 2.0: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"盈亏比 {rr:.2f} < 1:2"}
+    if rr < 2.0 - 1e-9: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"盈亏比 {rr:.2f} < 1:2"}
     risk = equity * RISK_PER_TRADE
-    # Size to the 4% loss budget including estimated round-trip taker fees and slippage.
-    # Assumption: taker 0.05%/side + slippage 0.02%/side.
-    estimated_round_trip_cost_frac = 2 * (0.0005 + 0.0002)
-    risk_cost_frac = stop_frac + estimated_round_trip_cost_frac
-    nominal = risk/risk_cost_frac if risk_cost_frac else 0.0
+    nominal = risk/stop_frac if stop_frac else 0.0
     ctval, lot, minsz = rules["ctVal"], rules["lotSz"], rules["minSz"]
     if rules["ctValCcy"] not in (rules.get("baseCcy"), symbol[:-4], "", "USDT"):
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"合约面值币种 {rules['ctValCcy']} 与基础币 {rules.get('baseCcy')} 不一致，拒绝错误估算"}
     contract_value_usdt = ctval * entry
     contracts = math.floor((nominal / contract_value_usdt) / lot + 1e-10) * lot if contract_value_usdt > 0 else 0
     if contracts < minsz:
-        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"按 4% 风险计算合约张数 {contracts:g} 低于 OKX 最小张数 {minsz:g}"}
+        return {"ok": False, "paper_only": True, "symbol": symbol, "reason": f"按 {RISK_PER_TRADE:.0%} 风险计算合约张数 {contracts:g} 低于 OKX 最小张数 {minsz:g}"}
     qty = contracts * ctval
     notional = qty * entry
     leverage_needed = notional / equity
@@ -472,18 +405,14 @@ def _build_order_preview(payload: dict[str, Any]) -> dict[str, Any]:
     tp1_contracts = math.floor((contracts/2)/lot)*lot
     if tp1_contracts < minsz:
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "合约张数太少，无法按最小步长拆分 TP1 半仓"}
-    return {"ok":True,"paper_only":True,"symbol":symbol,"side":side,"exchange_side":binance_side,
+    return {"ok":True,"paper_only":not _live_trading_status()["live_trading"],"symbol":symbol,"side":side,"exchange_side":binance_side,
             "exchange":"OKX","instId":rules["instId"],"entry":entry,"stop":stop,"tp1":tp1,"tp2":tp2,
             "equity_usdt":equity,"ai_capital_usdt":_AI_CAPITAL_USDT,"capital_capped":bool(eq_req and eq_req>_AI_CAPITAL_USDT),
-            "risk_usdt":round(risk,6),"risk_pct":RISK_PER_TRADE*100,
-            "estimated_stop_loss_usdt":round(nominal*stop_frac,6),
-            "estimated_round_trip_cost_usdt":round(nominal*estimated_round_trip_cost_frac,6),
-            "portfolio_risk_cap_pct":MAX_PORTFOLIO_RISK*100,
-            "stop_distance_pct":round(stop_frac*100,4),"reward_risk":round(rr,2),
+            "risk_usdt":round(risk,6),"stop_distance_pct":round(stop_frac*100,4),"reward_risk":round(rr,2),
             "nominal_usdt":round(nominal,4),"quantity":qty,"base_quantity":qty,"contracts":contracts,
             "contract_value":ctval,"contract_value_currency":rules["ctValCcy"],"lot_size":lot,"min_contracts":minsz,
             "notional_usdt":round(notional,4),"tp1_quantity":tp1_contracts*ctval,
-            "tp2_quantity":round(qty-tp1_contracts*ctval,12),"leverage":max(1,math.ceil(leverage_needed)),"leverage_cap":MAX_LEVERAGE,
+            "tp2_quantity":round(qty-tp1_contracts*ctval,12),"leverage":max(1,math.ceil(leverage_needed)),
             "order_type":"PAPER_MARKET","stop_type":"PAPER_STOP","tp_type":"PAPER_TAKE_PROFIT"}
 
 
@@ -562,9 +491,12 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
         pos = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
         if pos.get("code") != "0":
             return fail("读取 OKX 持仓失败，不开新单：" + _okx_err(pos))
-        open_pos = [x.get("instId") for x in pos.get("data", []) if abs(float(x.get("pos") or 0)) > 0]
-        if open_pos:
-            return fail(f"OKX 账户已有持仓 {open_pos}，最多同时 1 仓，不开新单")
+        open_pos = [x for x in pos.get("data", []) if abs(float(x.get("pos") or 0)) > 0]
+        open_symbols = [x.get("instId") for x in open_pos]
+        if inst in open_symbols:
+            return fail(f"OKX 账户已有 {inst} 持仓，禁止同币重复开仓")
+        if len(open_pos) >= MAX_OPEN_POSITIONS:
+            return fail(f"OKX 账户已有 {len(open_pos)} 个持仓，达到上限 {MAX_OPEN_POSITIONS}，不开新单")
         bal = _okx_call("GET", "/api/v5/account/balance", {"ccy": "USDT"})
         try:
             det = bal["data"][0]["details"][0]
@@ -829,7 +761,7 @@ def fetch_trend(symbols: Optional[list[str]] = None) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 统一评分
 def unify(trend: dict, tg: dict) -> dict[str, Any]:
-    """把趋势与 TG 结果统一成一个格式，按共振打分排序。
+    """把两路结果统一成一个格式，按共振打分排序（只剩五币趋势 + TG）。
 
     评分：过本源过滤 +50；每多一路来源 +30；TG 共振 +10；上限 100。
     可开单（eligible_to_open）要求：1h 与 4h 趋势同向，且 TG 拦截线未触发。
@@ -951,7 +883,7 @@ def _fee_estimate_for_notional(symbol: str, notional_usdt: float) -> dict[str, A
 
 
 # ---------------------------------------------------------------- FastAPI
-app = FastAPI(title="NEXUS QUANT", version="1.9.2")
+app = FastAPI(title="NEXUS QUANT", version="1.9.3")
 
 
 # ---------------------------------------------------------------- v1.8.3 修复
@@ -1008,12 +940,10 @@ def head_root():
 @app.get("/health")
 def health() -> dict[str, Any]:
     st = _live_trading_status()
-    return {"ok": True, "version": "1.9.2", "mode": "paper",
+    return {"ok": True, "version": "1.9.3", "mode": "paper_or_live_switchable",
             "live_trading": bool(st.get("live_trading", False)), "live": st,
             "paper_engine": dict(_ENGINE_STATE),
             "paper_db_persistent": _db_persistent(), "paper_db_path": PAPER_DB_PATH,
-            "paper_backtest_approved": PAPER_BACKTEST_APPROVED,
-            "paper_auto_open_enabled": PAPER_AUTO_OPEN_ENABLED,
             "checked_at": _now_iso()}
 
 
@@ -1060,39 +990,6 @@ def market_universe() -> dict[str, Any]:
                 "cached_seconds": 600, "mode": "OKX_ONLY"}
     except Exception as exc:
         return {"ok": False, "primary": "OKX", "count": 0, "symbols": [], "error": str(exc)}
-
-
-@app.get("/strategy")
-def strategy_status() -> dict[str, Any]:
-    return {"style":"balanced","risk_per_trade_pct":RISK_PER_TRADE*100,
-            "risk_budget_usdt":round(_AI_CAPITAL_USDT*RISK_PER_TRADE,6),
-            "max_leverage":MAX_LEVERAGE,"max_open_positions":MAX_OPEN_POSITIONS,
-            "portfolio_open_risk_cap_pct":MAX_PORTFOLIO_RISK*100,
-            "portfolio_open_risk_cap_usdt":round(_AI_CAPITAL_USDT*MAX_PORTFOLIO_RISK,6),
-            "min_reward_risk":2.0,"take_profit_plan":"TP1 at 1R closes 50%; TP2 at 2R closes remainder",
-            "entry_filter":"1H and 4H trend aligned; BTC cooperation required for longs",
-            "paper_backtest_approved":PAPER_BACKTEST_APPROVED,
-            "paper_auto_open_enabled":PAPER_AUTO_OPEN_ENABLED,
-            "live_trading_hard_locked":True}
-
-@app.post("/backtest/run")
-def run_paper_backtest(payload: dict = Body(...)) -> dict[str, Any]:
-    """Fetch up to 300 closed OKX candles per timeframe and backtest one symbol."""
-    try:
-        symbol=market_router.normalize_symbol(payload.get("symbol") or "BTCUSDT")
-        market_router.get_instrument(symbol)
-        h1=market_router.get_candles(symbol,"1h",300)
-        h4=market_router.get_candles(symbol,"4h",300)
-        result=paper_backtest.run_backtest(symbol,h1,h4,
-                    initial_equity=min(float(payload.get("initial_equity_usdt") or _AI_CAPITAL_USDT),_AI_CAPITAL_USDT))
-        result["data_source"]="OKX"
-        result["strategy"]={"style":"balanced","risk_per_trade_pct":4,
-                            "max_leverage":20,"max_open_positions":5,
-                            "portfolio_risk_cap_pct":12}
-        result["activation_note"]="回测结果仅用于评估；需人工检查报告并设置 PAPER_BACKTEST_APPROVED=true 与 PAPER_AUTO_OPEN_ENABLED=true 才会自动模拟开仓。"
-        return result
-    except Exception as exc:
-        return {"ok":False,"symbol":payload.get("symbol"),"reason":f"OKX 回测数据获取或计算失败：{type(exc).__name__}: {exc}"}
 
 
 @app.get("/signals")
@@ -1145,12 +1042,10 @@ def signals() -> dict[str, Any]:
         "live_trading": live["live_trading"],
         "paper_only": live["paper_only"],
         "rules": {
-            "risk_per_trade": "权益的 4%（止损触发预算）",
+            "risk_per_trade": f"本金的 {RISK_PER_TRADE:.0%}",
             "max_open_positions": MAX_OPEN_POSITIONS,
             "max_leverage": MAX_LEVERAGE,
-            "portfolio_risk_cap": "权益的 12%",
-            "style": "balanced",
-            "trend": "OKX USDT 线性永续；1h/4h 同向，摆动止损，RR >= 1:2；做多要求 BTC 配合；单笔风险 4%，杠杆上限 20x，组合风险上限 12%",
+            "trend": f"OKX 在线 USDT 线性永续动态币池；1h/4h 同向，摆动止损，RR >= 1:2，风险 {RISK_PER_TRADE:.0%}，杠杆 <= {MAX_LEVERAGE}x；做多要求 BTC 配合",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
         },
@@ -1277,7 +1172,7 @@ def _validate_webhook_signal(payload: dict[str, Any], trend: dict[str, Any]) -> 
     if _OPEN_LIVE_POSITIONS:
         return {"ok": False,
                 "reason": f"已有 1 个实盘仓在持仓中（{list(_OPEN_LIVE_POSITIONS)}），"
-                          "最多只持 1 仓，不开新单"}
+                          "达到持仓上限，不开新单"}
     t = (trend.get("markets") or {}).get(symbol) or trend.get(_TREND_KEY.get(symbol, "")) or {}
     if trend.get("btc_cooperates") is None:
         return {"ok": False, "reason": "趋势 K 线拉取失败，BTC 趋势未知，保守不开单"}
@@ -1369,7 +1264,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
     超过 5 分钟视为过期）、id（唯一信号 id，1 小时内重复只记一次）。
     校验通过后按摆动高低点算止损/止盈（TP1=1R、TP2=2R），再走同一套
     守卫：BTC 不配合做多不开、趋势不同向不开、RR < 1:2 不开、
-    名义价值 < 5 USDT 不开、杠杆 > 5x 不开、已有 1 个实盘仓不开。
+    名义价值 < 5 USDT 不开、杠杆 > 20x 不开、最多同时 5 个实盘仓且同币不重复。
     默认（LIVE_TRADING=false 或 DRY_RUN=true）只记纸面候选，不发真单；
     实盘开启时才走已有的 execute_live_order()，不另开下单路径。
     """

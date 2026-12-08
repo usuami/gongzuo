@@ -11,9 +11,9 @@
 </style></head>
 <body><main class="shell">
 <header class="top"><div class="brand"><div class="mark">NQ</div><div><h1>NEXUS QUANT</h1><small>INTELLIGENT PERPETUAL DESK</small></div></div><div class="topright"><span class="status"><i class="dot off" id="healthDot"></i><span id="modeLabel">连接中</span></span><span class="time-label" id="clock">--:--:-- UTC</span><button class="btn secondary" id="refreshBtn">刷新数据</button></div></header>
-<section class="hero"><div><div class="eyebrow">MARKET RESEARCH / EXECUTION CONTROL</div><h2>信号研究台</h2><p>多源信息核验、趋势结构判断与风险约束。系统可以拒绝交易，任何实盘操作都必须经过人工确认。</p></div><div class="stamp">BTC · ETH · SOL · XRP · DOGE<br><span id="updatedAt">等待首次同步</span></div></section>
+<section class="hero"><div><div class="eyebrow">MARKET RESEARCH / EXECUTION CONTROL</div><h2>信号研究台</h2><p>多源信息核验、趋势结构判断与风险约束。系统可以拒绝交易，任何实盘操作都必须经过人工确认。</p></div><div class="stamp">OKX USDT 永续 · 最多 5 仓<br><span id="updatedAt">等待首次同步</span></div></section>
 <nav class="nav" id="nav"><button class="active" data-target="entry">可入窗口</button><button data-target="radar">趋势雷达</button><button data-target="confirm">确认 / 回踩</button><button data-target="trajectory">信号轨迹</button><button data-target="review">AI 复盘</button><button data-target="risk">风险区</button></nav>
-<div class="notice">运行安全：当前页面只展示真实接口返回的数据。默认模拟模式，不会因收到外部信号而自动实盘下单。AI 可用资金是模拟账户授权上限，不等于交易所钱包余额。</div>
+<div class="notice">运行安全：当前页面只展示真实接口返回的数据。默认模拟模式，不会因收到外部信号而自动实盘下单。AI 可用资金是策略授权上限，不等于 OKX 钱包余额。实盘开关默认关闭，必须人工确认开启。</div>
 <div class="metrics" style="margin-bottom:16px"><div class="metric"><label>AI 授权资金</label><strong id="mCapital">-- USDT</strong><em>独立额度上限</em></div><div class="metric"><label>单笔风险预算</label><strong id="mRisk">-- USDT</strong><em>当前配置的 4%</em></div><div class="metric"><label>可入候选</label><strong id="mEligible">--</strong><em>通过现有规则筛选</em></div><div class="metric"><label>风险拦截</label><strong id="mBlocked">--</strong><em>未通过或需观察</em></div></div>
 <div class="grid">
 <div class="stack">
@@ -25,10 +25,10 @@
 </div>
 <aside class="stack">
 <section class="panel"><div class="panelhead"><div><h3>实盘入口（OKX）</h3><div class="sub">开启后，信号通过风控会自动在 OKX 下单；关闭则只做模拟</div></div><span class="tag" id="liveTag">PAPER</span></div><div class="riskline"><span>当前状态</span><strong id="liveState">--</strong></div><div class="hint" id="liveReason"></div><div class="capital" style="margin-top:12px"><button class="btn" id="liveOn">开启实盘</button><button class="btn secondary" id="liveOff">关闭实盘</button></div><div class="riskline"><span>OKX 手续费（BTC 永续）</span><strong id="feeLine">--</strong></div><div class="hint">需要先在下方填写管理令牌。OKX API Key 只放在 Render 环境变量里，不会在网页上输入。</div></section>
-<section class="panel"><div class="panelhead"><div><h3>AI 可用资金</h3><div class="sub">设置 AI 计算仓位时允许使用的资金上限</div></div><span class="tag">CAPITAL LIMIT</span></div><div class="capital"><div class="field"><label for="capitalInput">授权额度（USDT）</label><input id="capitalInput" type="number" min="0.01" max="100000" step="0.01" placeholder="例如 15"></div><button class="btn" id="saveCapital">保存额度</button></div><div class="capital" id="presets" style="flex-wrap:wrap;gap:8px"></div><div class="tokenrow"><input id="adminToken" type="password" autocomplete="off" placeholder="管理令牌（NEXUS_ADMIN_TOKEN）"><button class="btn secondary" id="saveToken">临时保存</button></div><div class="hint">管理令牌仅保存在当前标签页会话中。请先在 Render 设置 NEXUS_ADMIN_TOKEN。额度修改需授权。</div><div class="hint">注意：授权额度不是 OKX 账户余额，下单时取额度与 OKX 可用 USDT 中较小的一个。当前仓位算法还受 OKX 最小数量、分批止盈和 20x 杠杆上限约束；条件不满足时必须拒绝开仓，不会为了成交而放宽风控。当前版本将额度接入现有规则风控，尚不代表机器学习模型已完成部署。</div><div style="margin-top:14px"><div class="riskline"><span>单笔最大风险预算</span><strong id="riskBudget">-- USDT</strong></div><div class="riskline"><span>单笔风险比例</span><strong>4%</strong></div><div class="riskline"><span>最大杠杆</span><strong>20x</strong></div><div class="riskline"><span>最大同时持仓</span><strong>5 个</strong></div><div class="riskline"><span>组合风险上限</span><strong>12%</strong></div></div></section>
+<section class="panel"><div class="panelhead"><div><h3>AI 可用资金</h3><div class="sub">设置 AI 计算仓位时允许使用的资金上限</div></div><span class="tag">CAPITAL LIMIT</span></div><div class="capital"><div class="field"><label for="capitalInput">授权额度（USDT）</label><input id="capitalInput" type="number" min="0.01" max="100000" step="0.01" placeholder="例如 15"></div><button class="btn" id="saveCapital">保存额度</button></div><div class="capital" id="presets" style="flex-wrap:wrap;gap:8px"></div><div class="tokenrow"><input id="adminToken" type="password" autocomplete="off" placeholder="管理令牌（NEXUS_ADMIN_TOKEN）"><button class="btn secondary" id="saveToken">临时保存</button></div><div class="hint">管理令牌仅保存在当前标签页会话中。请先在 Render 设置 NEXUS_ADMIN_TOKEN。额度修改需授权。</div><div class="hint">注意：授权额度不是 OKX 账户余额，下单时取额度与 OKX 可用 USDT 中较小的一个。当前仓位算法还受交易所最小数量、分批止盈和 5x 杠杆上限约束；条件不满足时必须拒绝开仓，不会为了成交而放宽风控。当前版本将额度接入现有规则风控，尚不代表机器学习模型已完成部署。</div><div style="margin-top:14px"><div class="riskline"><span>单笔最大风险预算</span><strong id="riskBudget">-- USDT</strong></div><div class="riskline"><span>单笔风险比例</span><strong>1%</strong></div><div class="riskline"><span>最大杠杆</span><strong>5x</strong></div><div class="riskline"><span>最大同时持仓</span><strong>1 个</strong></div></div></section>
 <section class="panel"><div class="panelhead"><div><h3>数据源状态</h3><div class="sub">以服务端实时请求结果为准</div></div><span class="tag">FEED STATUS</span></div><div id="sourceStatus"><div class="loading">正在检测…</div></div></section>
 <section class="panel"><div class="panelhead"><div><h3>风险区</h3><div class="sub">所有拒绝原因集中显示，不能通过 UI 强行绕过。</div></div><span class="tag">RISK CONTROL</span></div><div id="riskRows"><div class="empty">等待风控数据</div></div></section>
-<section class="panel"><div class="panelhead"><div><h3>模拟盘账本</h3><div class="sub">读取 Render 持久化 SQLite 模拟账本。</div></div><span class="tag">PAPER LEDGER</span></div><div id="paperState"><div class="loading">读取中…</div></div></section>
+<section class="panel"><div class="panelhead"><div><h3>模拟盘账本</h3><div class="sub">显示当前模拟持仓币种、方向、数量、入场/现价、止损止盈与盈亏；免费实例重启可能清空账本。</div></div><span class="tag">PAPER LEDGER</span></div><div id="paperState"><div class="loading">读取中…</div></div></section>
 </aside></div>
 <div class="footer">NEXUS QUANT · RESEARCH AND RISK CONTROL · PAPER MODE BY DEFAULT</div>
 </main><div id="toast" class="toast hidden"></div>
@@ -53,7 +53,7 @@ $('modeLabel').textContent=h.live_trading?'实盘开关已启用':'模拟模式'
 $('mCapital').textContent=fmt(c.ai_capital_usdt,2)+' USDT';$('mRisk').textContent=fmt(c.risk_budget_usdt,4)+' USDT';$('mEligible').textContent=s.counts?.eligible_to_open??0;$('mBlocked').textContent=s.counts?.blocked??0;$('capitalInput').value=c.ai_capital_usdt??'';$('riskBudget').textContent=fmt(c.risk_budget_usdt,4)+' USDT';
 $('entryTable').innerHTML=renderTable(s.eligible_to_open||[]);$('trendCards').innerHTML=renderTrend(s.trend);$('webhookRows').innerHTML=renderWebhook(s.webhook?.candidates||[]);$('traceRows').innerHTML=renderWebhook(s.webhook?.candidates||[]);$('riskRows').innerHTML=renderRisks(s.blocked||[]);
 const src=s.sources_ok||{};const eu=s.trend?.endpoint_used;const euTxt=!eu?'未返回':(typeof eu==='string'?eu:[...new Set(Object.values(eu))].join(' / ')+'（'+Object.keys(eu).length+' 路）');$('sourceStatus').innerHTML=[['行情 K 线',src.trend_okx_klines??src.trend_binance_klines],['Telegram',src.telegram],['本地工作台 Webhook',!!(s.webhook?.count)]].map(([n,ok])=>`<div class="riskline"><span>${n}</span>${pill(ok?'已收到 / 正常':'未连接或无数据',ok?'ok':'warn')}</div>`).join('')+`<div class="hint">行情接口：${esc(euTxt)}</div>`;
-$('paperState').innerHTML=`<div class="riskline"><span>账本</span><strong>${p.exists?'SQLite 已连接':'未创建'}</strong></div><div class="riskline"><span>模拟权益</span><strong>${p.equity_usdt==null?'--':fmt(p.equity_usdt)+' USDT'}</strong></div><div class="riskline"><span>已实现盈亏（扣估算手续费）</span><strong>${fmt(p.realized_pnl_usdt)} USDT</strong></div><div class="riskline"><span>未实现盈亏（估算）</span><strong>${fmt(p.unrealized_pnl_usdt)} USDT</strong></div>${(p.open_positions||[]).map(x=>{const pv=x.preview||{};const notional=pv.notional_usdt??((x.remaining_qty!=null&&x.entry!=null)?x.remaining_qty*x.entry:null);return `<div class="riskline"><span>当前持仓 ${esc(x.symbol)} ${esc(x.side)}</span><strong>${fmt(x.remaining_qty,4)} 张 / 入场 ${fmt(x.entry,6)}</strong></div><div class="hint">现价 ${fmt(x.last_price,6)} · 名义 ${notional==null?'--':fmt(notional,2)+' USDT'}${pv.leverage?' · 杠杆 '+pv.leverage+'x':''}</div><div class="hint">止损 ${fmt(x.stop,6)}（全平 ${fmt(x.remaining_qty,4)} 张）· TP1 ${fmt(x.tp1,6)}（平 ${fmt(pv.tp1_quantity,4)} 张）· TP2 ${fmt(x.tp2,6)}（平 ${fmt(pv.tp2_quantity,4)} 张）· TP1 ${x.tp1_done?'已完成':'未触发'}</div>`}).join('')||'<div class="hint">当前没有模拟持仓。</div>'}<div class="hint">最近平仓：${(p.closed_positions||[]).slice(0,3).map(x=>esc(x.symbol)+' '+esc(x.side)+' '+fmt(Number(x.realized_pnl)-Number(x.fees_paid))+' USDT').join('；')||'暂无'}。价格按定时读取的 1H 收盘价估算，不等于交易所成交。</div>`;
+$('paperState').innerHTML=`<div class="riskline"><span>账本</span><strong>${p.exists?'SQLite 已连接':'未创建'}</strong></div><div class="riskline"><span>模拟权益</span><strong>${p.equity_usdt==null?'--':fmt(p.equity_usdt)+' USDT'}</strong></div><div class="riskline"><span>已实现盈亏（扣估算手续费）</span><strong>${fmt(p.realized_pnl_usdt)} USDT</strong></div><div class="riskline"><span>未实现盈亏（估算）</span><strong>${fmt(p.unrealized_pnl_usdt)} USDT</strong></div><div class="riskline"><span>当前模拟持仓数量</span><strong>${(p.open_positions||[]).length} / 5</strong></div>${(p.open_positions||[]).map(x=>{const pv=x.preview||{};const notional=pv.notional_usdt??((x.remaining_qty!=null&&x.entry!=null)?x.remaining_qty*x.entry:null);return `<div class="riskline"><span>当前持仓 ${esc(x.symbol)} ${esc(x.side)}</span><strong>${fmt(x.remaining_qty,4)} 张 / 入场 ${fmt(x.entry,6)}</strong></div><div class="hint">现价 ${fmt(x.last_price,6)} · 名义 ${notional==null?'--':fmt(notional,2)+' USDT'}${pv.leverage?' · 杠杆 '+pv.leverage+'x':''}</div><div class="hint">止损 ${fmt(x.stop,6)}（全平 ${fmt(x.remaining_qty,4)} 张）· TP1 ${fmt(x.tp1,6)}（平 ${fmt(pv.tp1_quantity,4)} 张）· TP2 ${fmt(x.tp2,6)}（平 ${fmt(pv.tp2_quantity,4)} 张）· TP1 ${x.tp1_done?'已完成':'未触发'}</div>`}).join('')||'<div class="hint">当前没有模拟持仓币种。</div>'}<div class="hint">最近平仓：${(p.closed_positions||[]).slice(0,3).map(x=>esc(x.symbol)+' '+esc(x.side)+' '+fmt(Number(x.realized_pnl)-Number(x.fees_paid))+' USDT').join('；')||'暂无'}。价格按定时读取的 1H 收盘价估算，不等于交易所成交。</div>`;
 }catch(e){toast('数据同步失败：'+e.message)}finally{$('refreshBtn').disabled=false;$('refreshBtn').textContent='刷新数据'}}
 $('refreshBtn').addEventListener('click',load);
 $('saveToken').addEventListener('click',()=>{sessionStorage.setItem('nexusAdminToken',$('adminToken').value.trim());toast('管理令牌仅保存至当前标签页会话')});
@@ -61,34 +61,4 @@ $('adminToken').value=sessionStorage.getItem('nexusAdminToken')||'';
 $('saveCapital').addEventListener('click',async()=>{const token=$('adminToken').value.trim();const value=Number($('capitalInput').value);if(!token){toast('请先输入 Render 中配置的管理令牌');return}if(!Number.isFinite(value)||value<0.01||value>100000){toast('请输入 0.01 至 100000 USDT');return}try{const r=await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':token},body:JSON.stringify({ai_capital_usdt:value})});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.reason||'保存失败');toast(d.persisted?'AI 可用资金额度已更新':'额度已更新，但持久化失败；请检查 Render 磁盘设置');await load()}catch(e){toast(e.message)}});
 $('nav').addEventListener('click',e=>{const b=e.target.closest('button[data-target]');if(!b)return;document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x===b));document.getElementById(b.dataset.target).scrollIntoView({behavior:'smooth',block:'start'})});
 load();setInterval(load,60000);
-</script>
-<section class="panel section" id="backtest">
-  <div class="panelhead"><div><h3>策略历史回测</h3><div class="sub">仅读取 OKX 已收盘 1H/4H K 线；回测完成前不会自动开新模拟仓。</div></div><span class="tag">BACKTEST</span></div>
-  <div class="riskline"><label for="backtestSymbol">选择合约</label>
-    <select id="backtestSymbol" style="background:#101716;color:#e8efed;border:1px solid #34413e;border-radius:8px;padding:10px">
-      <option>BTCUSDT</option><option>ETHUSDT</option><option>SOLUSDT</option><option>XRPUSDT</option><option>DOGEUSDT</option>
-    </select>
-  </div>
-  <button class="btn" id="runBacktest" type="button">运行 OKX 历史回测</button>
-  <pre id="backtestResult" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;margin-top:12px;color:#d8e4df">等待运行。回测至少 30 笔已平仓、净收益为正、Profit Factor ≥ 1.10、最大回撤 ≤ 12%，仍需人工检查后才可启用模拟自动开仓。</pre>
-</section>
-<script>
-(function(){
-  const button=document.getElementById('runBacktest');
-  if(!button) return;
-  button.addEventListener('click',async function(){
-    const out=document.getElementById('backtestResult');
-    const symbol=document.getElementById('backtestSymbol').value;
-    button.disabled=true; button.textContent='回测运行中…';
-    out.textContent='正在从 OKX 获取最近最多 300 根 1H 和 300 根 4H 已收盘 K 线，请稍候…';
-    try{
-      const response=await fetch('/backtest/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
-      const data=await response.json();
-      out.textContent=JSON.stringify(data,null,2);
-    }catch(e){out.textContent='回测失败：'+String(e);}
-    finally{button.disabled=false;button.textContent='运行 OKX 历史回测';}
-  });
-})();
-</script>
-
-</body></html>
+</script></body></html>

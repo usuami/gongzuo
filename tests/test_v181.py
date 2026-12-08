@@ -3,6 +3,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import main, market_router
 
 class V181Tests(unittest.TestCase):
+    def test_user_risk_parameters(self):
+        self.assertAlmostEqual(main.RISK_PER_TRADE, 0.04)
+        self.assertEqual(main.MAX_LEVERAGE, 20)
+        self.assertEqual(main.MAX_OPEN_POSITIONS, 5)
+        self.assertEqual(main.PAPER_MAX_OPEN_POSITIONS, 5)
+
     def test_symbol_normalization(self):
         self.assertEqual(market_router.normalize_symbol('BTC-USDT-SWAP'), 'BTCUSDT')
         self.assertEqual(market_router.normalize_symbol('1000PEPE-USDT-SWAP'), '1000PEPEUSDT')
