@@ -46,6 +46,12 @@ class WebhookGateTests(unittest.TestCase):
             mock.patch.object(market_router, "get_funding_rate", return_value=0.00005),
             mock.patch.object(market_router, "get_oi_history",
                               return_value=[{"oi_ccy": 100.0}] * 8 + [{"oi_ccy": 103.0}]),
+            # v2.0.0-p14：这些夹具早于保证金门，平账 + v2 目标杠杆定仓
+            # （名义 = 目标杠杆 × 权益）算出的保证金 ≈ 权益本身，1.05 缓冲
+            # 会拦住每一个首单。这里把缓冲 patch 成 1.0，让 webhook/阶梯/
+            # 跟踪这些与保证金无关的逻辑照常可测；保证金门本身由 p14
+            # 的专用测试覆盖（tests/test_v200_p14.py）。
+            mock.patch.object(main, "MARGIN_BUFFER", 1.0),
         ]
         for p in self.patches: p.start()
         for k in ("LIVE_TRADING", "DRY_RUN"): os.environ.pop(k, None)

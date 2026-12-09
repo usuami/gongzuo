@@ -126,8 +126,8 @@ class LiveLadderTests(unittest.TestCase):
 
     # -- version ------------------------------------------------------
     def test_version_p11(self):
-        self.assertEqual(main.VERSION, "2.0.0-p12")
-        self.assertEqual(main.health()["version"], "2.0.0-p12")
+        self.assertEqual(main.VERSION, "2.0.0-p14")
+        self.assertEqual(main.health()["version"], "2.0.0-p14")
 
     # -- ladder amends --------------------------------------------------
     def test_half_r_amends_both_ocos_to_breakeven(self):
@@ -208,10 +208,12 @@ class LiveLadderTests(unittest.TestCase):
 
     def test_live_ladder_off_paper_ladder_still_works(self):
         # LIVE_LADDER_ON 只关实盘阶梯，模拟盘阶梯用 LADDER_ON，不受影响
+        # v2.0.0-p14：夹具数量 1.0（保证金 100×1/20=5U，本金 15U 放得下；
+        # 原来 10.0 保证金 50U，平账上开不出来）。
         with mock.patch.dict(os.environ, {"LIVE_LADDER_ON": "0"}):
             main._paper_open_from_webhook(
                 {"signal_id": "p11-paper", "symbol": "AAAUSDT", "direction": "LONG"},
-                {"entry": 100.0, "stop": 98.0, "tp1": 103.0, "tp2": 106.0, "quantity": 10.0})
+                {"entry": 100.0, "stop": 98.0, "tp1": 103.0, "tp2": 106.0, "quantity": 1.0})
             t = {"AAAUSDT": {"last": "101"}}
             with mock.patch.object(market_router, "get_tickers", return_value=t):
                 main._paper_engine_cycle()

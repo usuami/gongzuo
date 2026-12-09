@@ -31,10 +31,11 @@ class V195Tests(unittest.TestCase):
         self.assertIn("<span>单笔风险比例（实盘）</span><strong>4%</strong>", html)
         self.assertIn("<span>最大杠杆（实盘）</span><strong>20x</strong>", html)
         self.assertIn("<span>最大同时持仓（实盘）</span><strong>5 个</strong>", html)
-        self.assertIn("<span>模拟盘</span><strong>仓位/杠杆不设上限</strong>", html)
+        # v2.0.0-p13：模拟盘最多同时 6 个仓（p7 时不设上限）。
+        self.assertIn("<span>模拟盘</span><strong>最多 6 个仓，杠杆不设上限</strong>", html)
         # Hint text under the capital panel.
         self.assertIn("实盘 20x 杠杆上限约束", html)
-        self.assertIn("模拟盘不设仓位/杠杆上限", html)
+        self.assertIn("模拟盘最多 6 个仓、杠杆不设上限", html)
         # Stale values must be gone from the panel.
         self.assertNotIn("<span>单笔风险比例</span><strong>1%</strong>", html)
         self.assertNotIn("<span>最大杠杆</span><strong>5x</strong>", html)

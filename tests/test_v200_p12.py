@@ -32,9 +32,14 @@ class DemoKeyTests(unittest.TestCase):
     def setUp(self):
         p1.WebhookGateTests.setUp(self)
 
+    def tearDown(self):
+        # v2.0.0-p14：setUp 启动的 patch（含 MARGIN_BUFFER=1.0）必须停掉，
+        # 否则泄漏到后面的测试（p14 的缓冲测试会读到 1.0 而不是 1.05）。
+        p1.WebhookGateTests.tearDown(self)
+
     def test_version_is_p12(self):
-        self.assertEqual(main.VERSION, "2.0.0-p12")
-        self.assertEqual(main.health()["version"], "2.0.0-p12")
+        self.assertEqual(main.VERSION, "2.0.0-p14")
+        self.assertEqual(main.health()["version"], "2.0.0-p14")
 
     def test_demo_mode_with_demo_keys_uses_demo(self):
         with mock.patch.dict(os.environ, {**LIVE, **DEMO, "OKX_DEMO": "true"}):

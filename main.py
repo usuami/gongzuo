@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p12，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p14，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -36,7 +36,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p12"
+VERSION = "2.0.0-p14"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -153,7 +153,9 @@ MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
 MIN_NOTIONAL_USDT = 5.0  # 不在上表里的币的默认最小名义价值
 MAX_LEVERAGE = 20  # 用户确认的最高杠杆上限；实际杠杆按风险和保证金动态计算
 RISK_PER_TRADE = 0.04  # 单笔风险预算 = 可用策略本金的 4%
-MAX_OPEN_POSITIONS = 5  # 实盘的最大同时持仓数；模拟盘 v2.0.0-p7 起不设上限
+MAX_OPEN_POSITIONS = 5  # 实盘的最大同时持仓数
+MAX_PAPER_POSITIONS = 6  # v2.0.0-p13：模拟盘最多同时 6 个仓（p7 起曾不设上限，2026-12-09 用户改为 6 仓）
+MARGIN_BUFFER = 1.05  # v2.0.0-p14：开仓保证金缓冲，与实盘 execute_live_order 同款 5%
 # 本进程内实盘仓缓存；真正持仓以 OKX 账户为准，每次开仓前重新读取 OKX。
 _OPEN_LIVE_POSITIONS: dict[str, dict[str, Any]] = {}
 
@@ -182,7 +184,7 @@ _WEBHOOK_CANDIDATES: list[dict[str, Any]] = []
 # SQLite remains available for local development/tests and legacy deployments.
 PAPER_DB_PATH = os.environ.get("PAPER_DB_PATH", "/tmp/paper-trading.sqlite3")
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-# v2.0.0-p7：模拟盘不设同时持仓数上限（实盘上限见 MAX_OPEN_POSITIONS）。
+# v2.0.0-p13：模拟盘最多同时 6 个仓（实盘上限见 MAX_OPEN_POSITIONS=5）；上限只拦新开单，不平已有仓。
 # 模拟账本的“读风险→开仓”和引擎周期互斥，防止并发信号一起突破组合限制
 _PAPER_LOCK = threading.RLock()
 
@@ -342,6 +344,52 @@ def _live_ladder_on() -> bool:
     return _env_bool("LIVE_LADDER_ON", True)
 
 
+def _locked_margin(preview: Optional[dict[str, Any]], entry: Optional[float],
+                    qty: Optional[float]) -> float:
+    """v2.0.0-p14：逐仓保证金 = 名义 / 杠杆。preview 缺 notional/leverage
+    时按 entry×qty / 20（老仓兼容，20 是实盘杠杆上限）。"""
+    pv = preview or {}
+    notional = _f(pv.get("notional_usdt"))
+    if not notional or notional <= 0:
+        notional = (entry or 0.0) * (qty or 0.0)
+    lev = _f(pv.get("leverage")) or 20.0
+    if not notional or notional <= 0 or not lev or lev <= 0:
+        return 0.0
+    return notional / lev
+
+
+def _paper_used_margin(open_rows: Any) -> float:
+    """未平模拟仓已锁保证金之和。开仓时记的 locked_margin_usdt 直接用；
+    老仓没有这个键时按 entry×remaining/20 补（TP1 后剩余数量已变小）。"""
+    total = 0.0
+    for r in open_rows:
+        try:
+            pv = json.loads(r["preview_json"] or "{}")
+        except (ValueError, TypeError):
+            pv = {}
+        locked = _f(pv.get("locked_margin_usdt"))
+        if locked is None:
+            locked = _locked_margin(pv, float(r["entry"]), float(r["remaining_qty"]))
+        total += locked or 0.0
+    return total
+
+
+def _paper_margin_status(conn: Any) -> tuple[float, float, float]:
+    """返回 (equity, used, free)：equity = 本金 + 已实现 + 未实现（与 /paper
+    同款定义）；used = 未平仓已锁保证金之和；free = max(0, equity − used)。"""
+    open_rows = conn.execute("SELECT * FROM paper_positions WHERE status='OPEN'").fetchall()
+    all_rows = conn.execute("SELECT realized_pnl,fees_paid FROM paper_positions").fetchall()
+    realized = sum(float(r["realized_pnl"]) - float(r["fees_paid"]) for r in all_rows)
+    unrealized = 0.0
+    for r in open_rows:
+        mark = float(r["last_price"] or r["entry"])
+        sign = 1.0 if r["side"] == "LONG" else -1.0
+        unrealized += (mark - float(r["entry"])) * float(r["remaining_qty"]) * sign
+    equity = _AI_CAPITAL_USDT + realized + unrealized
+    used = _paper_used_margin(open_rows)
+    return equity, used, max(0.0, equity - used)
+
+
 def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
     """Persist a simulated position only; this function has no exchange calls."""
     _paper_init()
@@ -350,10 +398,34 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
             return {"opened": False, "reason": "signal_id 已存在，持久化去重"}
         existing = conn.execute("SELECT symbol FROM paper_positions WHERE status='OPEN'").fetchall()
         same = next((r["symbol"] for r in existing if r["symbol"] == record["symbol"]), None)
-        # v2.0.0-p7：模拟盘不限制同时持仓数，只禁同币重复开仓（防同一币种
-        # 被两个信号重复建仓）；实盘的 5 仓上限在 execute_live_order 里另行检查。
+        # v2.0.0-p13：模拟盘最多同时 6 个仓（p7 起曾不设上限）；上限只拦新开单，
+        # 已有仓不动。策略竞赛和 webhook 都走这个函数，所以一个口子就够了。
+        # 实盘的 5 仓上限在 execute_live_order 里另行检查。
         if same:
             reason = "该币已有模拟仓：" + same
+            conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
+                record["signal_id"], record["symbol"], record["direction"],
+                json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
+            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": reason, "open_symbols": [r["symbol"] for r in existing]})
+            conn.commit()
+            return {"opened": False, "reason": reason, "open_symbols": [r["symbol"] for r in existing]}
+        if len(existing) >= MAX_PAPER_POSITIONS:
+            reason = f"模拟仓已满（{len(existing)}/{MAX_PAPER_POSITIONS}），不开新单"
+            conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
+                record["signal_id"], record["symbol"], record["direction"],
+                json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
+            _paper_event(conn, record["signal_id"], "REJECTED", {"reason": reason, "open_symbols": [r["symbol"] for r in existing]})
+            conn.commit()
+            return {"opened": False, "reason": reason, "open_symbols": [r["symbol"] for r in existing]}
+        # v2.0.0-p14：逐仓保证金门（与实盘同款 5% 缓冲）。目标杠杆定仓的
+        # 预览保证金 ≈ 权益本身，权益恰好等于本金的平账上首单也可能被
+        # 1.05 缓冲拦住——这是跟实盘一致的行为（实盘 avail 通常大于 AI
+        # 额度所以能开；模拟盘权益高于本金、有浮盈时同样能开）。
+        margin_need = _locked_margin(preview, _f(preview.get("entry")), _f(preview.get("quantity")))
+        _eq, _used, free = _paper_margin_status(conn)
+        if margin_need * MARGIN_BUFFER > free:
+            reason = (f"保证金不足（可用 {free:.2f} U，需约 {margin_need * MARGIN_BUFFER:.2f} U，"
+                      f"含 5% 缓冲）")
             conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,?)", (
                 record["signal_id"], record["symbol"], record["direction"],
                 json.dumps(record, ensure_ascii=False), "rejected", reason, _now_iso()))
@@ -368,6 +440,9 @@ def _paper_open_from_webhook(record: dict[str, Any], preview: dict[str, Any]) ->
         if not _f(preview.get("r_distance")):
             preview = {**preview,
                        "r_distance": abs(float(preview["entry"]) - float(preview["stop"]))}
+        # v2.0.0-p14：开仓时锁定的逐仓保证金，之后不变（平仓/TP1 不改它，
+        # 可用保证金只按未平仓的 locked 之和算）。
+        preview = {**preview, "locked_margin_usdt": round(margin_need, 8)}
         conn.execute("""INSERT INTO paper_positions(
             signal_id,symbol,side,entry,stop,tp1,tp2,quantity,remaining_qty,
             tp1_done,status,opened_at,last_price,preview_json)
@@ -480,6 +555,23 @@ def _paper_engine_cycle_locked() -> dict[str, Any]:
                 _paper_close_piece(conn,pos,float(pos["remaining_qty"]),fill,name)
                 conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?",(_now_iso(),pos["id"]))
                 actions.append({"signal_id":pos["signal_id"],"action":name,"exit":fill})
+                continue
+            # v2.0.0-p14：逐仓强平（最新价或 1m 影线碰到强平价）。止损比强平价
+            # 近时止损先触发（上面已处理）；止损比强平价远、或影线越过强平时，
+            # 这里按强平价强制平掉，退出价取强平价，事件记 LIQUIDATED。
+            # TP1 后剩余数量变小，已锁保证金按剩余/开仓数量等比折算，强平价
+            # 与开仓时一致（与 OKX 部分平仓释放等比保证金的行为一致）。
+            locked = _f(preview_data.get("locked_margin_usdt"))
+            if locked is None:
+                locked = _locked_margin(preview_data, entry, float(pos["remaining_qty"]))
+            qty0 = _f(pos["quantity"]) or float(pos["remaining_qty"])
+            eff_margin = locked * (float(pos["remaining_qty"]) / qty0) if qty0 and qty0 > 0 else locked
+            liq = risk_engine.liquidation_price(side, entry, float(pos["remaining_qty"]), eff_margin)
+            liq_hit = liq is not None and ((lo <= liq) if side == "LONG" else (hi >= liq))
+            if liq_hit:
+                _paper_close_piece(conn, pos, float(pos["remaining_qty"]), liq, "LIQUIDATED")
+                conn.execute("UPDATE paper_positions SET status='CLOSED',closed_at=? WHERE id=?", (_now_iso(), pos["id"]))
+                actions.append({"signal_id": pos["signal_id"], "action": "LIQUIDATED", "exit": liq})
                 continue
             if tp1_hit and not tp1_done:
                 tp1_base_qty=_f(preview_data.get("tp1_quantity")) or float(pos["quantity"])/2.0
@@ -729,7 +821,19 @@ def _risk_state() -> dict[str, Any]:
         day=_now_iso()[:10]
         events=[{"event":r["event"],"created_at":r["created_at"],"detail":json.loads(r["detail_json"])}
                 for r in conn.execute("SELECT event,detail_json,created_at FROM paper_events WHERE created_at>=?",(day,)).fetchall()]
-    return risk_engine.account_state(_AI_CAPITAL_USDT, positions, events)
+    state = risk_engine.account_state(_AI_CAPITAL_USDT, positions, events)
+    # v2.0.0-p14：逐仓保证金占用。equity 用 /paper 同款定义（本金 + 已实现 +
+    # 未实现），与 state["equity"]（风控口径，盈利不计入）不同，见 README。
+    opened=[p for p in positions if p["status"]=="OPEN"]
+    realized=sum(float(p.get("realized_pnl") or 0)-float(p.get("fees_paid") or 0) for p in positions)
+    unrealized=sum((float(p.get("last_price") or p["entry"])-float(p["entry"]))
+                   * float(p["remaining_qty"]) * (1 if p["side"]=="LONG" else -1) for p in opened)
+    equity_paper=_AI_CAPITAL_USDT+realized+unrealized
+    used=_paper_used_margin(opened)
+    state["used_margin_usdt"]=round(used,8)
+    state["free_margin_usdt"]=round(max(0.0, equity_paper-used),8)
+    state["margin_used_pct"]=round(used/equity_paper,6) if equity_paper>0 else 0.0
+    return state
 
 
 def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity: Optional[float],
@@ -818,13 +922,20 @@ def _paper_snapshot() -> dict[str, Any]:
         mark=float(r["last_price"] or r["entry"])
         sign=1.0 if r["side"]=="LONG" else -1.0
         unrealized += (mark-float(r["entry"])) * float(r["remaining_qty"]) * sign
+    equity=_AI_CAPITAL_USDT+realized+unrealized
+    # v2.0.0-p14：逐仓保证金占用（与开仓门的 free 同款定义）
+    used_margin=_paper_used_margin(open_rows)
+    free_margin=max(0.0, equity-used_margin)
     return {"exists":True,"mode":"paper","db_path":PAPER_DB_PATH,"has_position":bool(open_rows),
             "open_positions":[rowdict(r) for r in open_rows],"closed_positions":[rowdict(r) for r in closed],
             "signals":[{k: v for k, v in dict(r).items() if k != "payload_json"} for r in signal_rows],
             "events":[{**{k: v for k, v in dict(r).items() if k != "detail_json"},
                        "detail": slim_detail(r["detail_json"])} for r in events],
             "realized_pnl_usdt":round(realized,8),"unrealized_pnl_usdt":round(unrealized,8),
-            "equity_usdt":round(_AI_CAPITAL_USDT+realized+unrealized,8),
+            "equity_usdt":round(equity,8),
+            "used_margin_usdt":round(used_margin,8),
+            "free_margin_usdt":round(free_margin,8),
+            "margin_used_pct":round(used_margin/equity,6) if equity>0 else 0.0,
             "ai_capital_usdt":_AI_CAPITAL_USDT}
 
 
@@ -1666,11 +1777,12 @@ def _compute_signals() -> dict[str, Any]:
         "rules": {
             "risk_per_trade": f"实盘：本金的 {RISK_PER_TRADE:.0%}；模拟盘高分信号按目标杠杆定仓（见 paper_rules）",
             "max_open_positions": MAX_OPEN_POSITIONS,
+            "max_paper_positions": MAX_PAPER_POSITIONS,
             "max_leverage": MAX_LEVERAGE,
             "trend": f"OKX 在线 USDT 线性永续动态币池；1h/4h 同向，摆动止损，RR >= 1:2；做多要求 BTC 配合",
             "telegram": "只做过滤/否决和共振，不单独触发开单；观望得 0 分，派发做空拦截多单",
             "paper_only": live["paper_only"],
-            "paper_rules": "模拟盘不限制同时持仓数和杠杆（同币不重复）；评分 >=80 目标 20x、70~80 目标 10x、低于 70 按风险预算算仓；单笔风险 = 目标杠杆 × 止损距离",
+            "paper_rules": "模拟盘最多 6 个同时持仓（同币不重复）；评分 >=80 目标 20x、70~80 目标 10x、低于 70 按风险预算算仓；单笔风险 = 目标杠杆 × 止损距离",
             "live_rules": f"实盘：最多 {MAX_OPEN_POSITIONS} 个持仓，杠杆上限 {MAX_LEVERAGE}x，单笔风险本金 {RISK_PER_TRADE:.0%}，同币不重复",
         },
         "elapsed_seconds": round(time.time() - started, 2),

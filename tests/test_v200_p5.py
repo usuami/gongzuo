@@ -242,7 +242,10 @@ class LedgerAttributionTests(_Base):
         sig = {"strategy": "momentum", "symbol": "AAAUSDT", "side": "LONG", "reason": "r", "atr": 0.2, "bar": 123}
         with mock.patch.object(market_router, "get_instrument", return_value={"instId": "AAA-USDT-SWAP"}), \
                 mock.patch.object(market_router, "instrument_size_rules", return_value=rules), \
-                mock.patch.object(main, "_okx_call") as okx:
+                mock.patch.object(main, "_okx_call") as okx, \
+                mock.patch.object(main, "MARGIN_BUFFER", 1.0):
+            # v2.0.0-p14：lab 预览 10x、保证金 ≈ 本金 15U，平账上 1.05 缓冲
+            # 会拦住首单；这里把缓冲 patch 成 1.0，只测 lab 归属打标。
             res = main._lab_open(sig, 10.0)
             again = main._lab_open(sig, 10.0)  # 同一根 K 线重复信号 → 持久化去重
         okx.assert_not_called()
@@ -529,7 +532,7 @@ class LiveSafetyTests(_Base):
 
     def test_health_and_version(self):
         h = main.health()
-        self.assertEqual(h["version"], "2.0.0-p12")
+        self.assertEqual(h["version"], "2.0.0-p14")
         self.assertEqual(h["strategy_lab"]["name"], "v2.0-phase5")
         self.assertFalse(h["entries_halted"])
         self.assertEqual(main.app.version, main.VERSION)

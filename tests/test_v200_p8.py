@@ -29,6 +29,8 @@ PAPER_TOP_KEYS = {
     "closed_positions", "signals", "events", "realized_pnl_usdt",
     "unrealized_pnl_usdt", "equity_usdt", "ai_capital_usdt",
     "db_persistent", "cached", "cache_age_seconds",
+    # v2.0.0-p14：逐仓保证金字段（看板 AI 资金面板读它们）
+    "used_margin_usdt", "free_margin_usdt", "margin_used_pct",
 }
 DASHBOARD_PREVIEW_KEYS = {"notional_usdt", "leverage", "tp1_quantity", "tp2_quantity"}
 
@@ -229,12 +231,25 @@ class PaperSlimTests(unittest.TestCase):
         reset_caches()
 
     def _seed_small(self):
-        for i in range(2):
-            pv = real_preview(f"S{i}USDT", 85)
-            res = main._paper_open_from_webhook(
-                {"signal_id": f"open-{i}", "symbol": f"S{i}USDT", "direction": "LONG"}, pv)
-            assert res["opened"], res
-        pv = real_preview("C0USDT", 70)
+        # 两个未平仓直接写库（不走开仓口子：real_preview 是 20x 满额仓，
+        # v2.0.0-p14 起保证金门会拦；这里测的是 /paper 瘦身不是开仓）。
+        with main._paper_connect() as conn:
+            for i in range(2):
+                pv = real_preview(f"S{i}USDT", 85)
+                conn.execute("""INSERT INTO paper_positions(signal_id,symbol,side,entry,stop,tp1,tp2,
+                    quantity,remaining_qty,tp1_done,status,realized_pnl,fees_paid,opened_at,
+                    closed_at,last_price,preview_json) VALUES(?,?,?,?,?,?,?,?,?,0,'OPEN',
+                    0,0,datetime('now'),NULL,?,?)""",
+                    (f"open-{i}", f"S{i}USDT", "LONG", pv["entry"], pv["stop"], pv["tp1"], pv["tp2"],
+                     pv["quantity"], pv["quantity"], pv["entry"], json.dumps(pv, ensure_ascii=False)))
+                # 开仓口子本来会给每单记一条 paper_signals（opened），这里补上，
+                # 否则 signals 只有后面手工插的 1 条，数量断言会挂。
+                conn.execute("INSERT INTO paper_signals VALUES(?,?,?,?,?,?,datetime('now'))",
+                             (f"open-{i}", f"S{i}USDT", "LONG",
+                              json.dumps({"signal_id": f"open-{i}", "symbol": f"S{i}USDT",
+                                          "direction": "LONG", "price": 100.0}, ensure_ascii=False),
+                              "opened", None))
+            pv = real_preview("C0USDT", 70)
         with main._paper_connect() as conn:
             conn.execute("""INSERT INTO paper_positions(signal_id,symbol,side,entry,stop,tp1,tp2,
                 quantity,remaining_qty,tp1_done,status,realized_pnl,fees_paid,opened_at,
@@ -313,12 +328,18 @@ class PaperSlimTests(unittest.TestCase):
 
     def test_paper_size_much_smaller_than_162k(self):
         # 贴近线上体量：15 未平仓 + 50 已平仓 + 50 signals + 100 events
-        #（含 2 个真实回测报告大事件）
-        for i in range(15):
-            pv = real_preview(f"S{i}USDT", 85 if i % 3 == 0 else 75)
-            res = main._paper_open_from_webhook(
-                {"signal_id": f"open-{i}", "symbol": f"S{i}USDT", "direction": "LONG"}, pv)
-            assert res["opened"], res
+        #（含 2 个真实回测报告大事件）。未平仓直接写库（不走开仓口子，
+        # v2.0.0-p13 起开仓口子最多 6 个仓，这里测的是 /paper 瘦身不是开仓）。
+        with main._paper_connect() as conn:
+            for i in range(15):
+                pv = real_preview(f"S{i}USDT", 85 if i % 3 == 0 else 75)
+                conn.execute("""INSERT INTO paper_positions(signal_id,symbol,side,entry,stop,tp1,tp2,
+                    quantity,remaining_qty,tp1_done,status,realized_pnl,fees_paid,opened_at,
+                    closed_at,last_price,preview_json) VALUES(?,?,?,?,?,?,?,?,?,0,'OPEN',
+                    0,0,datetime('now'),NULL,?,?)""",
+                    (f"open-{i}", f"S{i}USDT", "LONG", 100.0, 99.0, 101.0, 102.0,
+                     1.0, 1.0, 100.5, json.dumps(pv, ensure_ascii=False)))
+            conn.commit()
         with main._paper_connect() as conn:
             for i in range(50):
                 pv = real_preview(f"D{i}USDT", 70)
@@ -366,8 +387,8 @@ class PaperSlimTests(unittest.TestCase):
         self.assertEqual(dashboard_ledger_values(slim), dashboard_ledger_values(full))
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p12")
-        self.assertEqual(main.health()["version"], "2.0.0-p12")
+        self.assertEqual(main.VERSION, "2.0.0-p14")
+        self.assertEqual(main.health()["version"], "2.0.0-p14")
 
 
 HEALTH_TOP_KEYS = {
@@ -395,7 +416,7 @@ class HealthCacheTests(unittest.TestCase):
         self.assertFalse(resp["cached"])
         self.assertEqual(resp["cache_age_seconds"], 0.0)
         self.assertEqual(set(resp.keys()), HEALTH_TOP_KEYS)
-        self.assertEqual(resp["version"], "2.0.0-p12")
+        self.assertEqual(resp["version"], "2.0.0-p14")
         self.assertTrue(resp["paper_db_connected"])
         self.assertEqual(db.call_count, 1)
 

@@ -115,7 +115,10 @@ class RiskV2PreviewTests(unittest.TestCase):
 
 
 class PaperOpenTests(unittest.TestCase):
-    def test_seventh_paper_position_opens(self):
+    def test_seventh_paper_position_rejected(self):
+        # v2.0.0-p13：模拟盘最多同时 6 个仓，第 7 个新信号被拒（p7 时第 7 个能开）。
+        # v2.0.0-p14：夹具数量 0.1（每仓保证金 100×0.1/20=0.5U），6 个仓
+        # 只用 3U，保证金门不拦，第 7 个纯粹被 6 仓上限拦住。
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(main, "PAPER_DB_PATH", os.path.join(d, "x.db")), \
              mock.patch.object(main, "_AI_CAPITAL_USDT", 10.0):
@@ -124,12 +127,19 @@ class PaperOpenTests(unittest.TestCase):
                 res = main._paper_open_from_webhook(
                     {"signal_id": f"s{i}", "symbol": f"C{i}USDT", "direction": "LONG"},
                     {"entry": 100.0, "stop": 99.0, "tp1": 101.0, "tp2": 102.0,
-                     "quantity": 1.0})
+                     "quantity": 0.1})
                 self.assertTrue(res["opened"], res)
             res = main._paper_open_from_webhook(
                 {"signal_id": "s6", "symbol": "C6USDT", "direction": "LONG"},
-                {"entry": 100.0, "stop": 99.0, "tp1": 101.0, "tp2": 102.0, "quantity": 1.0})
-            self.assertTrue(res["opened"], res)
+                {"entry": 100.0, "stop": 99.0, "tp1": 101.0, "tp2": 102.0, "quantity": 0.1})
+            self.assertFalse(res["opened"], res)
+            self.assertIn("已满", res["reason"])
+            self.assertIn("6", res["reason"])
+            # 上限只拦新开单，已有 6 个仓一个没少
+            with main._paper_connect() as conn:
+                rows = conn.execute("SELECT status FROM paper_positions").fetchall()
+            self.assertEqual(len(rows), 6)
+            self.assertTrue(all(r["status"] == "OPEN" for r in rows))
 
     def test_same_symbol_still_rejected(self):
         with tempfile.TemporaryDirectory() as d, \
@@ -189,8 +199,8 @@ class BacktestPaperTests(unittest.TestCase):
         self.assertEqual(res["rejected_risk"], 0, res)
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p12")
-        self.assertEqual(main.health()["version"], "2.0.0-p12")
+        self.assertEqual(main.VERSION, "2.0.0-p14")
+        self.assertEqual(main.health()["version"], "2.0.0-p14")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,10 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 FEE_PER_SIDE = 0.0005
-CLOSE_EVENTS = ("STOP_LOSS", "TRAILING_STOP", "TP1_HALF_CLOSE", "TP2_FINAL_CLOSE", "EMERGENCY_CLOSE")
+# v2.0.0-p14：逐仓强平默认维持保证金率（OKX BTC/ETH 等主流合约约 0.4%~0.5%，
+# 小币更高；这里取 0.5% 近似，单测可覆盖不同 mmr）。
+DEFAULT_MMR = 0.005
+CLOSE_EVENTS = ("STOP_LOSS", "TRAILING_STOP", "TP1_HALF_CLOSE", "TP2_FINAL_CLOSE", "EMERGENCY_CLOSE", "LIQUIDATED")
 
 
 def _env(name: str, default: float, lo: float, hi: float) -> float:
@@ -157,6 +160,30 @@ def ladder_stop(side: str, entry: float, stop: float, price: float,
     if f >= be_r - 1e-9:
         return min(stop, be), be_r
     return stop, None
+
+
+def liquidation_price(side: str, entry: float, qty: float, margin: float,
+                      mmr: float = DEFAULT_MMR) -> Optional[float]:
+    """v2.0.0-p14：逐仓强平价。仓位权益 = 保证金 + 未实现盈亏；强平发生在
+    仓位权益 = 维持保证金（mmr × 标记价 × 数量）那一刻。
+
+    LONG:  liq = (entry×qty − margin) / (qty × (1 − mmr))
+    SHORT: liq = (entry×qty + margin) / (qty × (1 + mmr))
+    margin ≤ 0、入场/数量无效，或算出来 liq ≤ 0（保证金 ≥ 名义，即杠杆 ≤1，
+    价格跌到 0 都不会爆仓）时返回 None。
+    """
+    if (not all(math.isfinite(v) for v in (entry, qty, margin, mmr))
+            or entry <= 0 or qty <= 0 or margin <= 0 or mmr < 0):
+        return None
+    if side == "LONG":
+        liq = (entry * qty - margin) / (qty * (1 - mmr))
+    elif side == "SHORT":
+        liq = (entry * qty + margin) / (qty * (1 + mmr))
+    else:
+        return None
+    if not math.isfinite(liq) or liq <= 0:
+        return None
+    return liq
 
 
 # ---------------------------------------------------------------- 账户状态
