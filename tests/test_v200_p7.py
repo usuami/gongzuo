@@ -199,8 +199,8 @@ class BacktestPaperTests(unittest.TestCase):
         self.assertEqual(res["rejected_risk"], 0, res)
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p18")
-        self.assertEqual(main.health()["version"], "2.0.0-p18")
+        self.assertEqual(main.VERSION, "2.0.0-p19")
+        self.assertEqual(main.health()["version"], "2.0.0-p19")
 
 
 if __name__ == "__main__":

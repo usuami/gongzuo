@@ -197,7 +197,7 @@ def _get_retry(path, params, tries=4):
 def get_history_candles(symbol: str, interval: str, start_ms: int, pause=0.15):
     """从 start_ms 到现在的全部已收盘 K 线，时间升序。"""
     inst = get_instrument(symbol)["instId"]
-    bar = {"1h": "1H", "4h": "4H"}[interval]
+    bar = {"1h": "1H", "4h": "4H", "1d": "1Dutc"}[interval]  # 日线用 UTC 日界（OKX 默认 1D 是东八区日界）
     rows, after = {}, None
     while True:
         params = {"instId": inst, "bar": bar, "limit": "300"}

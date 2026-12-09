@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p18，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p19，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -35,10 +35,11 @@ import strategies
 import strategy_backtest
 import strategy_lab
 import funnel
+import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p18"
+VERSION = "2.0.0-p19"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -2032,6 +2033,91 @@ def backtest_diagnose_report() -> dict[str, Any]:
             rep = None
     return {"running": _BACKTEST["running"], "progress": _BACKTEST["progress"],
             "error": _BACKTEST.get("diagnose_error"), "report": rep}
+
+
+def _screener_job(symbols: list[str], days: int) -> None:
+    try:
+        rep = screener.run(symbols, days, progress=lambda m: _BACKTEST.update(progress=m))
+        if not rep.get("ok"):
+            _BACKTEST["screener_error"] = rep.get("reason")
+            return
+        _BACKTEST["screener"] = rep
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, None, "SCREENER_REPORT", rep)
+            conn.commit()
+    except Exception as exc:
+        _BACKTEST["screener_error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        _BACKTEST.update(running=False, progress=None)
+
+
+def _screener_history(limit: int = 10) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            rows = conn.execute("SELECT detail_json FROM paper_events WHERE event='SCREENER_REPORT' ORDER BY id DESC LIMIT ?",
+                                (limit,)).fetchall()
+        for r in rows:
+            d = json.loads(r["detail_json"])
+            out.append({"generated_at": d.get("generated_at"), "definition_hash": d.get("definition_hash"),
+                        "days": d.get("days"), "passed": (d.get("verdict") or {}).get("passed"),
+                        "text": (d.get("verdict") or {}).get("text")})
+    except Exception:
+        pass
+    return out
+
+
+@app.post("/screener/run")
+def screener_run(payload: dict = Body(default={}), x_admin_token: Optional[str] = Header(default=None)):
+    """候选筛选器（只出报告）：三个事先写死的候选，不带止损止盈，毛收益 vs 成本。需管理令牌。
+    规则写死、不接受参数调整；每跑一次都会留档，重复运行会在返回里提醒（同一段历史反复跑等于调参）。"""
+    denied = _admin_denied(x_admin_token)
+    if denied:
+        return denied
+    if not screener.frozen_ok():
+        return JSONResponse(status_code=500, content={"ok": False, "reason": "筛选器规则与冻结值不一致，拒绝运行"})
+    try:
+        days = int((payload or {}).get("days") or 365)
+        raw = (payload or {}).get("symbols")
+        if raw is not None and not isinstance(raw, list):
+            raise ValueError
+        symbols = [market_router.normalize_symbol(x) for x in raw] if raw else \
+            [u["symbol"] for u in market_router.get_liquid_universe()][:20]
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "symbols 须为数组，days 须为整数"})
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"ok": False, "reason": f"取币池失败：{type(exc).__name__}"})
+    symbols = list(dict.fromkeys(symbols))
+    if not 150 <= days <= 365 or not 10 <= len(symbols) <= 30:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "天数 150~365，币 10~30 个（512MB 实例限制；跨币种动量至少要 10 个币）"})
+    with _BACKTEST_LOCK:
+        if _BACKTEST["running"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "已有回测在运行"})
+        _BACKTEST.update(running=True, progress="排队", screener_error=None)
+    prior = len(_screener_history(50))
+    threading.Thread(target=_screener_job, args=(symbols, days), name="screener", daemon=True).start()
+    out = {"ok": True, "started": True, "run_number": prior + 1, "symbols": len(symbols), "days": days}
+    if prior:
+        out["warning"] = f"这是第 {prior + 1} 次运行。规则已冻结，重复在同一段历史上跑不会产生新证据，只会增加“看到想要结果”的机会。"
+    return out
+
+
+@app.get("/screener/report")
+def screener_report() -> dict[str, Any]:
+    rep = _BACKTEST.get("screener")
+    hist = _screener_history()
+    if rep is None and hist:
+        try:
+            with _paper_connect() as conn:
+                row = conn.execute("SELECT detail_json FROM paper_events WHERE event='SCREENER_REPORT' ORDER BY id DESC LIMIT 1").fetchone()
+            rep = json.loads(row["detail_json"]) if row else None
+        except Exception:
+            rep = None
+    return {"running": _BACKTEST["running"], "progress": _BACKTEST["progress"],
+            "error": _BACKTEST.get("screener_error"), "report": rep, "history": hist,
+            "definition_hash": screener.DEFINITION_HASH, "frozen_ok": screener.frozen_ok()}
 
 
 @app.get("/review")

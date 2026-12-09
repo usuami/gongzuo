@@ -1,4 +1,4 @@
-"""v2.0.0-p18：流动性分档、薄币不当晋级证据、实验室失败重试、开单漏斗（全部离线）。"""
+"""v2.0.0-p19：流动性分档、薄币不当晋级证据、实验室失败重试、开单漏斗（全部离线）。"""
 import json, os, sys, time, unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -269,8 +269,8 @@ class LabRecordTests(FixtureBase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p18")
-        self.assertEqual(main.app.version, "2.0.0-p18")
+        self.assertEqual(main.VERSION, "2.0.0-p19")
+        self.assertEqual(main.app.version, "2.0.0-p19")
         self.assertEqual(main._strategy_scan_limit() if "STRATEGY_SCAN_SYMBOLS" not in os.environ else 120, 120)
 
 
