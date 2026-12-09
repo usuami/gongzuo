@@ -31,10 +31,10 @@ def flat(bars):
     return {"BTCUSDT": {"h1": h1, "h4": [], "funding": [], "rules": None}}
 
 
-def one(bars, side="LONG", score=85):
+def one(bars, side="LONG", score=85, live=False):
     data = flat(bars)
     sig = {T0 + H1: [{"symbol": "BTCUSDT", "direction": side, "score": score, "atr": 1.0}]}
-    return bt.simulate(data, sig, T0, T0 + len(bars) * H1, 1000.0, 60)
+    return bt.simulate(data, sig, T0, T0 + len(bars) * H1, 1000.0, 60, live)
 
 
 class BacktestTests(unittest.TestCase):
@@ -61,6 +61,12 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(one([(100,) * 4, (100, 110, 97, 105)])["exit_reasons"], {"STOP_LOSS": 1})
         gap = one([(100,) * 4, (100, 100.5, 99.5, 100), (90, 91, 89, 90)])
         self.assertLess(gap["net_pnl_usdt"], -150)
+
+    def test_live_rules_cap_loss_but_paper_p7_does_not(self):
+        bars = [(100, 100, 100, 100), (100, 100.5, 97, 97.5)]
+        paper, live = one(bars), one(bars, live=True)
+        self.assertGreater(-paper["net_pnl_usdt"], 100)   # 20x 目标杠杆：亏远超 4%
+        self.assertLessEqual(-live["net_pnl_usdt"], 40)    # 4% 风险预算
 
     def test_take_profit_and_short(self):
         r = one([(100,) * 4, (100, 107, 99.5, 106)])

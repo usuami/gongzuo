@@ -95,8 +95,11 @@ def size_position(entry: float, stop: float, equity: float, risk_usdt: float, ma
 
 # ---------------------------------------------------------------- 组合模拟
 def simulate(data: dict[str, dict], signals: dict[int, list[dict]], start: int, end: int,
-             capital: float, min_score: float) -> dict[str, Any]:
-    """在 [start, end) 内从空仓开始跑一遍；结束时按最后收盘价强制平仓。"""
+             capital: float, min_score: float, live_rules: bool = False) -> dict[str, Any]:
+    """在 [start, end) 内从空仓开始跑一遍；结束时按最后收盘价强制平仓。
+
+    live_rules=True：按实盘规则——4% 风险预算定仓位、杠杆 ≤20x、最多 5 仓、
+    保留回撤/当日亏损/组合风险限制。False：与模拟盘 p7 一致（目标杠杆、无上限）。"""
     slip = risk_engine.config()["slippage_per_side"]
     fee = risk_engine.FEE_PER_SIDE
     bars = {s: {x["time"]: x for x in d["h1"]} for s, d in data.items() if d.get("trade", True)}
@@ -134,6 +137,9 @@ def simulate(data: dict[str, dict], signals: dict[int, list[dict]], start: int, 
             counts["signals"] += 1
             # v2.0.0-p7：回测跟模拟盘一致，不限制同时持仓数（同币仍不重复）；
             # 杠杆按评分目标（>=80 分 20x、70~80 分 10x），低于 70 分按风险预算。
+            if live_rules and len(opened) >= MAX_POSITIONS:
+                counts["rejected_risk"] += 1
+                continue
             side, ref = sig["direction"], bar["open"]
             entry = ref * (1 + (slip if side == "LONG" else -slip))
             levels = risk_engine.atr_levels(side, entry, sig["atr"], sig["score"])
@@ -141,13 +147,13 @@ def simulate(data: dict[str, dict], signals: dict[int, list[dict]], start: int, 
             state = risk_engine.account_state(capital, positions, [e for e in events if e["created_at"] >= today],
                                               datetime.fromtimestamp(t / 1000, timezone.utc))
             budget = levels["ok"] and risk_engine.risk_budget(state, side, sig["score"], sig["atr"] / entry * 100,
-                                                              BASE_RISK, MAX_LEVERAGE, unlimited=True)
+                                                              BASE_RISK, MAX_LEVERAGE, unlimited=not live_rules)
             if not budget or not budget["ok"]:
                 counts["rejected_risk"] += 1
                 continue
             size = size_position(entry, levels["stop"], budget["equity"], budget["risk_usdt"],
                                  budget["max_notional"], data[sym].get("rules"),
-                                 target_leverage=risk_engine.target_leverage(sig["score"]))
+                                 target_leverage=None if live_rules else risk_engine.target_leverage(sig["score"]))
             if not size:
                 counts["rejected_size"] += 1
                 continue
@@ -243,7 +249,7 @@ def verdict(m: dict[str, Any]) -> dict[str, Any]:
 
 
 def run(data: dict[str, dict], capital: float, split: float = 0.7,
-        progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+        progress: Optional[Callable[[str], None]] = None, live_rules: bool = True) -> dict[str, Any]:
     """前 split 段调参，后段只验证一次；当前线上参数也单独报告。"""
     traded = [s for s, d in data.items() if d.get("trade", True)]
     starts = [d["h1"][99]["time"] + H1 for s, d in data.items() if s in traded and len(d["h1"]) > 100]
@@ -260,7 +266,7 @@ def run(data: dict[str, dict], capital: float, split: float = 0.7,
 
     def sim(a: int, b: int, score: float, atr: float) -> dict[str, Any]:
         with risk_engine.override(atr_stop_mult=atr):
-            return simulate(data, signals, a, b, capital, score)
+            return simulate(data, signals, a, b, capital, score, live_rules)
 
     if progress:
         progress("样本内调参")
@@ -273,6 +279,12 @@ def run(data: dict[str, dict], capital: float, split: float = 0.7,
                "in_sample": sim(first, cut, live_score, live_atr),
                "out_of_sample": sim(cut, last, live_score, live_atr)}
     current["verdict"] = verdict(current["out_of_sample"])
+    control = None
+    if live_rules:  # 对照组：同参数，按模拟盘 p7 规则（高分高杠杆、无上限）
+        with risk_engine.override(atr_stop_mult=live_atr):
+            control = {"rules": "模拟盘 p7：评分≥80 目标 20x、70~80 目标 10x、无上限",
+                       "in_sample": simulate(data, signals, first, cut, capital, live_score),
+                       "out_of_sample": simulate(data, signals, cut, last, capital, live_score)}
     tuned = None
     if best:
         tuned = {"min_score": best["min_score"], "atr_stop_mult": best["atr_stop_mult"],
@@ -281,7 +293,8 @@ def run(data: dict[str, dict], capital: float, split: float = 0.7,
         tuned["verdict"] = verdict(tuned["out_of_sample"])
     return {"ok": True, "engine": "v2.0-phase3", "generated_at": datetime.now(timezone.utc).isoformat(),
             "symbols": traded, "capital_usdt": capital, "split": split, "split_date": _iso(cut)[:10],
-            "criteria": CRITERIA, "current_params": current, "tuned_params": tuned,
+            "criteria": CRITERIA, "rules": "实盘规则（4% 风险预算、≤20x、≤5 仓、保留回撤/日亏/组合限制）" if live_rules else "模拟盘 p7 规则",
+            "current_params": current, "tuned_params": tuned, "paper_rules_control": control,
             "tuned_note": None if best else "样本内没有任何参数组合达到最少交易数，未调参",
             "grid_in_sample": [{k: g[k] for k in ("min_score", "atr_stop_mult", "trades", "net_pnl_usdt",
                                                   "profit_factor", "max_drawdown_pct")} for g in grid],
@@ -291,7 +304,7 @@ def run(data: dict[str, dict], capital: float, split: float = 0.7,
                 "没有历史买卖价差，未做流动性过滤；币种是按现在挑的，存在幸存者偏差",
                 "OKX 资金费率历史约 3 个月，更早时段按每 8h 0.01% 扣费",
                 "1h K 线看不到根内走势顺序：止损优先，跟踪止损从下一根生效",
-                "模拟盘 v2.0.0-p7 起不设仓位/杠杆/回撤停止线，回测与之保持一致"]}
+                "主结果按实盘规则；paper_rules_control 是模拟盘 p7 规则的对照，不要混着看"]}
 
 
 # ---------------------------------------------------------------- 阶段 4：参数建议对照
