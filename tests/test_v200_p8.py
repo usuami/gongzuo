@@ -366,8 +366,8 @@ class PaperSlimTests(unittest.TestCase):
         self.assertEqual(dashboard_ledger_values(slim), dashboard_ledger_values(full))
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p11")
-        self.assertEqual(main.health()["version"], "2.0.0-p11")
+        self.assertEqual(main.VERSION, "2.0.0-p12")
+        self.assertEqual(main.health()["version"], "2.0.0-p12")
 
 
 HEALTH_TOP_KEYS = {
@@ -376,7 +376,7 @@ HEALTH_TOP_KEYS = {
     "entries_halted", "paper_db_persistent", "paper_db_connected",
     "paper_db_backend", "paper_db_path", "checked_at",
     "cached", "cache_age_seconds",
-    # v2.0.0-p11：实盘阶梯监控状态（/health 顶层新增字段）
+    # v2.0.0-p12：实盘阶梯监控状态（/health 顶层新增字段）
     "live_ladder", "live_ladder_on",
 }
 
@@ -395,7 +395,7 @@ class HealthCacheTests(unittest.TestCase):
         self.assertFalse(resp["cached"])
         self.assertEqual(resp["cache_age_seconds"], 0.0)
         self.assertEqual(set(resp.keys()), HEALTH_TOP_KEYS)
-        self.assertEqual(resp["version"], "2.0.0-p11")
+        self.assertEqual(resp["version"], "2.0.0-p12")
         self.assertTrue(resp["paper_db_connected"])
         self.assertEqual(db.call_count, 1)
 

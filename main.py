@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p11，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p12，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
@@ -36,7 +36,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p11"
+VERSION = "2.0.0-p12"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -536,7 +536,7 @@ _LIVE_LADDER_STATE: dict[str, Any] = {"running": False, "last_run": None,
 
 
 def _live_ladder_cycle() -> dict[str, Any]:
-    """实盘阶梯保护监控（v2.0.0-p11）：每 60 秒随模拟盘引擎一起跑。
+    """实盘阶梯保护监控（v2.0.0-p12）：每 60 秒随模拟盘引擎一起跑。
 
     只动真格的条件：实盘开关开着且 DRY_RUN=false。开关关着或 DRY_RUN=true
     时绝不碰 OKX（连 amend 也不调），直接返回。监控里任何异常都只记错误
@@ -840,7 +840,19 @@ def _dry_run_enabled() -> bool:
     return _env_bool("DRY_RUN", True)
 
 
+def _okx_key_set() -> str:
+    """当前走哪个环境：OKX_DEMO=true 就是模拟盘，false 就是实盘。模拟盘只用
+    模拟盘密钥，实盘只用实盘密钥，两套密钥绝不混用、不回退。"""
+    return "demo" if _env_bool("OKX_DEMO", False) else "live"
+
+
 def _okx_creds() -> tuple[str, str, str]:
+    """v2.0.0-p12：模拟盘只用模拟盘密钥（OKX_DEMO_API_KEY/SECRET/PASSPHRASE），
+    实盘只用实盘密钥（OKX_API_KEY/SECRET/PASSPHRASE）。模拟盘密钥不全时返回
+    空元组，让服务拒绝下单——绝不用实盘密钥代替，避免两套密钥串环境。"""
+    if _env_bool("OKX_DEMO", False):
+        return (os.environ.get("OKX_DEMO_API_KEY", ""), os.environ.get("OKX_DEMO_API_SECRET", ""),
+                os.environ.get("OKX_DEMO_API_PASSPHRASE", ""))
     return (os.environ.get("OKX_API_KEY", ""), os.environ.get("OKX_API_SECRET", ""),
             os.environ.get("OKX_API_PASSPHRASE", ""))
 
@@ -856,7 +868,8 @@ def _live_trading_status() -> dict[str, Any]:
     dry_run = _dry_run_enabled()  # 阶段 6：未设置 DRY_RUN 时按 true 处理（默认只演练），与文档一致
     k, sec, pw = _okx_creds()
     base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
-            "okx_demo": _env_bool("OKX_DEMO", False), "live_trading_hard_locked": False}
+            "okx_demo": _env_bool("OKX_DEMO", False), "okx_key_set": _okx_key_set(),
+            "live_trading_hard_locked": False}
     if not requested:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "实盘开关未开启，只做模拟"}
@@ -864,8 +877,11 @@ def _live_trading_status() -> dict[str, Any]:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "环境变量 DRY_RUN=true，强制只演练；删掉它或设为 false 才能真下单"}
     if not (k and sec and pw):
-        return {**base, "live_trading": False, "paper_only": True,
-                "reason": "OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE 未齐全，仍按模拟跑"}
+        if base["okx_demo"]:
+            why = "模拟盘密钥 OKX_DEMO_API_KEY/SECRET/PASSPHRASE 未齐全，仍按模拟跑（绝不用实盘密钥代替）"
+        else:
+            why = "实盘密钥 OKX_API_KEY/SECRET/PASSPHRASE 未齐全，仍按模拟跑"
+        return {**base, "live_trading": False, "paper_only": True, "reason": why}
     return {**base, "live_trading": True, "paper_only": False,
             "reason": "实盘已开启：信号通过风控后自动在 OKX 下单"
                       + ("（OKX 模拟盘环境）" if base["okx_demo"] else "")}
@@ -1114,7 +1130,7 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
                         sent=True, emergency_closed=(cp.get("code") == "0"),
                         emergency_close_error=None if cp.get("code") == "0" else _okx_err(cp),
                         ord_id=ord_id)
-        # v2.0.0-p11：保护单全部挂好后记一条实盘仓记录（监控靠它找回在管仓）。
+        # v2.0.0-p12：保护单全部挂好后记一条实盘仓记录（监控靠它找回在管仓）。
         # 表写失败不影响已成交的仓（仓已在 OKX 上受保护），只记下错误请人工核对；
         # 注意：记录丢了的仓监控会当成“表里没有”而跳过，永远不会被阶梯保护。
         record_error = None
@@ -1467,7 +1483,7 @@ def _engine_loop() -> None:
         except Exception as exc:  # 引擎出错不能把线程带死
             _ENGINE_STATE.update(last_ok=False, last_error=f"{type(exc).__name__}: {exc}")
         _ENGINE_STATE["last_run"] = _now_iso()
-        # v2.0.0-p11：实盘阶梯保护监控随模拟盘一起跑；监控内部已做开关/
+        # v2.0.0-p12：实盘阶梯保护监控随模拟盘一起跑；监控内部已做开关/
         # DRY_RUN 门禁和异常兜底，这里再包一层，绝不能把线程带死。
         try:
             lres = _live_ladder_cycle()

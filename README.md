@@ -1,6 +1,36 @@
-# NEXUS QUANT v2.0.0-p11 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v2.0.0-p12 — OKX only / Supabase PostgreSQL persistence
 
 本版本基于用户上传的 `gongzuo-main 3.zip`（原始项目 v1.9.3）修改。交易市场仍仅使用 OKX USDT 线性永续合约；模拟交易账本现支持 Supabase PostgreSQL，未配置数据库时继续兼容 SQLite 本地开发。
+
+## v2.0.0-p12 模拟盘密钥与实盘密钥分开（基于 p11，只改密钥选取）
+
+用户有 OKX 模拟盘 API，要求：实盘密钥原样保留，跑模拟（OKX 模拟盘环境）
+时走模拟盘那套密钥。
+
+**改了什么**
+
+- 新增环境变量 `OKX_DEMO_API_KEY` / `OKX_DEMO_API_SECRET` / `OKX_DEMO_API_PASSPHRASE`。
+  模拟盘只用模拟盘密钥，实盘只用实盘密钥，两套密钥绝不混用、不回退：
+  `OKX_DEMO=true` 时只认模拟盘那套，模拟盘密钥没配齐服务就拒绝下单，
+  绝不用实盘密钥代替；`OKX_DEMO=false` 时只认实盘那套。
+- `/health` 的 live 段新增 `okx_key_set`（`demo` / `live`），只报用哪套，不报密钥值。
+
+**没改的**
+
+- 实盘密钥（`OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`）原样保留，
+  不读、不写、不删。
+- 开仓、阶梯、监控、模拟盘规则一律不动；模拟盘账本本身不下 OKX 单，不用密钥。
+
+**在 Render 里这样用（密钥只能由你在 Render 环境变量里填，不要发在聊天里）**
+
+1. 加三个变量：`OKX_DEMO_API_KEY`、`OKX_DEMO_API_SECRET`、`OKX_DEMO_API_PASSPHRASE`，
+   填模拟盘那套；`OKX_DEMO=true`。
+2. 等重新部署后看 `/health`：`okx_demo` 为 true、`okx_key_set` 为 `demo`。
+3. 再从看板打开实盘开关：下的单走 OKX 模拟盘环境（模拟资金），p11 的阶梯
+   会去改模拟盘里的 OCO 止损；真钱一分不动。
+
+**注意**：`OKX_DEMO=true` 只是换环境，不换开关逻辑。实盘开关没开时仍然只做模拟；
+开了之后才下单，只不过下在模拟盘环境。
 
 ## v2.0.0-p11 实盘阶梯保护（基于 p10，只动实盘监控，不改开仓）
 
