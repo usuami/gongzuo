@@ -349,6 +349,122 @@ def validate_live(symbols: list[str], days: int, capital: float, param: str, sug
     return compare(load_data(symbols, days, progress), capital, param, suggested, progress)
 
 
+# ---------------------------------------------------------------- 诊断：评分有没有预测力、比随机入场好不好
+import random as _random
+import statistics as _st
+
+FWD_HOURS = (4, 12, 24)
+
+
+def _bucket(score: float) -> str:
+    return "≥80" if score >= 80 else "70-80" if score >= 70 else "60-70" if score >= 60 else "<60"
+
+
+def _span(data: dict[str, dict], split: float = 0.7) -> tuple[int, int]:
+    traded = [s for s, d in data.items() if d.get("trade", True)]
+    first = max(min(d["h1"][99]["time"] + H1 for s, d in data.items() if s in traded),
+                data["BTCUSDT"]["h4"][54]["time"] + H4)
+    return first, max(data[s]["h1"][-1]["time"] for s in traded) + H1
+
+
+def forward_returns(data: dict[str, dict], signals: dict[int, list[dict]], flip: bool = False) -> dict[str, Any]:
+    """只看信号后的价格，不带止损止盈：入场=下一根开盘，持有 N 小时，扣往返成本。
+    同币在持有期内的后续信号跳过，避免重叠样本把 n 吹大。flip=True 取相反方向。"""
+    cost = 2 * (risk_engine.FEE_PER_SIDE + risk_engine.config()["slippage_per_side"])
+    bars = {s: {x["time"]: x for x in d["h1"]} for s, d in data.items() if d.get("trade", True)}
+    out: dict[str, Any] = {}
+    for h in FWD_HOURS:
+        groups: dict[str, list[float]] = {}
+        last: dict[str, int] = {}
+        for t in sorted(signals):
+            for sig in signals[t]:
+                sym = sig["symbol"]
+                b0, b1 = bars.get(sym, {}).get(t), bars.get(sym, {}).get(t + (h - 1) * H1)
+                if not b0 or not b1 or t < last.get(sym, 0):
+                    continue
+                last[sym] = t + h * H1
+                sgn = (1 if sig["direction"] == "LONG" else -1) * (-1 if flip else 1)
+                r = (sgn * (b1["close"] / b0["open"] - 1) - cost) * 100
+                for g in ("全部", _bucket(sig["score"])):
+                    groups.setdefault(g, []).append(r)
+        out[f"{h}h"] = {g: _fwd_stats(v) for g, v in sorted(groups.items())}
+    return {"round_trip_cost_pct": round(cost * 100, 3), "by_horizon": out}
+
+
+def _fwd_stats(v: list[float]) -> dict[str, Any]:
+    n = len(v)
+    mean = sum(v) / n
+    se = _st.pstdev(v) / n ** 0.5 if n > 1 else None
+    return {"n": n, "mean_pct": round(mean, 4), "hit_pct": round(sum(x > 0 for x in v) / n * 100, 1),
+            "t_stat": round(mean / se, 2) if se else None}
+
+
+def _flipped(signals: dict[int, list[dict]], rnd: Optional[_random.Random]) -> dict[int, list[dict]]:
+    out = {}
+    for t, sigs in signals.items():
+        out[t] = [{**x, "direction": ("SHORT" if x["direction"] == "LONG" else "LONG")
+                   if rnd is None or rnd.random() < 0.5 else x["direction"]} for x in sigs]
+    return out
+
+
+def diagnose(data: dict[str, dict], capital: float, seeds: int = 5,
+             progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+    """评分策略 vs 随机方向 vs 反向，同样的止损止盈、成本与实盘规则；另附无止损的信号后收益。"""
+    if "BTCUSDT" not in data:
+        return {"ok": False, "reason": "必须包含 BTC 数据"}
+    signals = build_signals(data, progress)
+    first, last = _span(data)
+    score = signal_engine.min_score()
+    if progress:
+        progress("信号后收益")
+    fwd = {"real": forward_returns(data, signals), "flipped": forward_returns(data, signals, flip=True)}
+
+    def sim(sig):
+        return simulate(data, sig, first, last, capital, score, live_rules=True)
+
+    if progress:
+        progress("真实信号")
+    real = sim(signals)
+    keys = ("trades", "return_pct", "profit_factor", "max_drawdown_pct", "win_rate_pct")
+    pick = lambda m: {k: m[k] for k in keys}
+    rand = []
+    for i in range(seeds):
+        if progress:
+            progress(f"随机方向 {i + 1}/{seeds}")
+        rand.append(pick(sim(_flipped(signals, _random.Random(i)))))
+    if progress:
+        progress("反向")
+    flip = sim(_flipped(signals, None))
+    rets, pfs = [x["return_pct"] for x in rand], [x["profit_factor"] for x in rand]
+    f12 = fwd["real"]["by_horizon"]["12h"].get("全部")
+    notes = []
+    if real["return_pct"] > max(rets):
+        notes.append("止损止盈交易：真实信号好于全部随机方向样本")
+    elif real["return_pct"] < min(rets):
+        notes.append("止损止盈交易：真实信号差于全部随机方向样本（入场方向可能没有预测力甚至偏反）")
+    else:
+        notes.append("止损止盈交易：真实信号落在随机方向的范围内，与随机入场无法区分")
+    if f12 and f12["t_stat"] is not None:
+        t = f12["t_stat"]
+        notes.append(f"信号后 12 小时（扣成本）平均 {f12['mean_pct']}%，t={t}："
+                     + ("统计上显著为正" if t >= 2 else "统计上显著为负" if t <= -2 else "无显著预测力"))
+    if flip["return_pct"] > real["return_pct"]:
+        notes.append("反向做法比正向更好：不能直接当作策略，但说明当前方向判断没有优势")
+    return {"ok": True, "engine": "v2.0-diagnose", "generated_at": datetime.now(timezone.utc).isoformat(),
+            "capital_usdt": capital, "from": _iso(first)[:10], "to": _iso(last - 1)[:10],
+            "real": pick(real), "random": {"runs": rand, "return_range_pct": [min(rets), max(rets)],
+                                           "pf_range": [min(pfs), max(pfs)]},
+            "flipped": pick(flip), "forward": fwd, "conclusions": notes,
+            "limitations": ["全周期一次性对照，不调参，不分样本内外",
+                            "信号后收益做了同币持有期去重；随机方向只翻转方向，信号时刻与止损距离不变",
+                            "回测没有历史 OI 与流动性过滤；不能解释为实盘表现"]}
+
+
+def diagnose_live(symbols: list[str], days: int, capital: float,
+                  progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+    return diagnose(load_data(symbols, days, progress), capital, progress=progress)
+
+
 # ---------------------------------------------------------------- 拉数据
 def load_data(symbols: list[str], days: int, progress: Optional[Callable[[str], None]] = None) -> dict[str, dict]:
     start = int(time.time() * 1000) - days * 24 * H1

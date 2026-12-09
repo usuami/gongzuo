@@ -1985,6 +1985,55 @@ def backtest_report() -> dict[str, Any]:
             "error": _BACKTEST["error"], "report": report}
 
 
+def _diagnose_job(capital: float) -> None:
+    try:
+        rep = backtest_v2.diagnose_live(backtest_v2.DEFAULT_SYMBOLS, 180, capital,
+                                        progress=lambda m: _BACKTEST.update(progress=m))
+        if not rep.get("ok"):
+            _BACKTEST["diagnose_error"] = rep.get("reason")
+            return
+        _BACKTEST["diagnose"] = rep
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, None, "DIAGNOSE_REPORT", rep)
+            conn.commit()
+    except Exception as exc:
+        _BACKTEST["diagnose_error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        _BACKTEST.update(running=False, progress=None)
+
+
+@app.post("/backtest/diagnose")
+def backtest_diagnose(x_admin_token: Optional[str] = Header(default=None)):
+    """诊断：评分策略 vs 随机方向/反向 + 信号后收益。需管理令牌；只出报告。"""
+    token = _admin_token()
+    if not token:
+        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
+        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
+    with _BACKTEST_LOCK:
+        if _BACKTEST["running"]:
+            return JSONResponse(status_code=409, content={"ok": False, "reason": "已有回测在运行"})
+        _BACKTEST.update(running=True, progress="排队", diagnose_error=None)
+    threading.Thread(target=_diagnose_job, args=(_AI_CAPITAL_USDT,), name="diagnose", daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+@app.get("/backtest/diagnose-report")
+def backtest_diagnose_report() -> dict[str, Any]:
+    rep = _BACKTEST.get("diagnose")
+    if rep is None:
+        try:
+            _paper_init()
+            with _paper_connect() as conn:
+                row = conn.execute("SELECT detail_json FROM paper_events WHERE event='DIAGNOSE_REPORT' ORDER BY id DESC LIMIT 1").fetchone()
+            rep = json.loads(row["detail_json"]) if row else None
+        except Exception:
+            rep = None
+    return {"running": _BACKTEST["running"], "progress": _BACKTEST["progress"],
+            "error": _BACKTEST.get("diagnose_error"), "report": rep}
+
+
 @app.get("/review")
 def review_status() -> dict[str, Any]:
     """阶段 4：模拟盘复盘（只读），附上次参数对照结果。"""
