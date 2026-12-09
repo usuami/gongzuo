@@ -126,8 +126,8 @@ class LiveLadderTests(unittest.TestCase):
 
     # -- version ------------------------------------------------------
     def test_version_p11(self):
-        self.assertEqual(main.VERSION, "2.0.0-p14")
-        self.assertEqual(main.health()["version"], "2.0.0-p14")
+        self.assertEqual(main.VERSION, "2.0.0-p15")
+        self.assertEqual(main.health()["version"], "2.0.0-p15")
 
     # -- ladder amends --------------------------------------------------
     def test_half_r_amends_both_ocos_to_breakeven(self):

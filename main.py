@@ -1,7 +1,8 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p14，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p15，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
-默认：模拟模式；实盘路径可用但默认关闭，必须配置 OKX API 凭据并经管理面板人工开启。
+默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
+但默认关闭，必须配置 OKX API 凭据并经管理面板人工切到实盘才下单。
 风控：单笔风险预算 4%，杠杆上限 20x，同时最多 5 个持仓，同币种禁止重复开仓。
 实盘执行：读取 OKX 账户余额与持仓，逐仓设置杠杆，市价开仓并立即挂 OCO 止损/止盈；
 保护单创建失败时尝试紧急平仓。系统不提供提现功能。
@@ -36,7 +37,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p14"
+VERSION = "2.0.0-p15"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -91,6 +92,24 @@ try:
         _LIVE_ENABLED = _saved_live
 except (OSError, ValueError):
     pass
+# v2.0.0-p15：三档交易模式（paper/demo/live），是下单环境的唯一控制。
+# paper=只记纸面账本不下 OKX 单；demo=下单走 OKX 模拟盘环境 + 模拟盘密钥；
+# live=下单走真实 OKX + 实盘密钥。_LIVE_ENABLED 是模式的同步镜像
+# （mode != "paper"），_live_trading_status() 仍读它当 requested。
+TRADE_MODES = ("paper", "demo", "live")
+_TRADE_MODE = "paper"
+_TRADE_MODE_PREV = None
+try:
+    _saved_mode = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8")).get("trade_mode")
+    if isinstance(_saved_mode, str) and _saved_mode in TRADE_MODES:
+        _TRADE_MODE = _saved_mode
+    _saved_prev = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8")).get("trade_mode_prev")
+    if isinstance(_saved_prev, str) and _saved_prev in ("demo", "live"):
+        _TRADE_MODE_PREV = _saved_prev
+except (OSError, ValueError):
+    pass
+if _TRADE_MODE != "paper":
+    _LIVE_ENABLED = True
 # 阶段 6：一键停止新开仓。同时写设置文件和数据库（Render 免费实例的文件重启会丢，数据库是准的）
 _ENTRIES_HALTED = False
 try:
@@ -106,7 +125,9 @@ def _save_settings() -> bool:
         AI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         AI_SETTINGS_PATH.write_text(json.dumps({"ai_capital_usdt": _AI_CAPITAL_USDT,
                                                 "live_enabled": _LIVE_ENABLED,
-                                                "entries_halted": _ENTRIES_HALTED}), encoding="utf-8")
+                                                "entries_halted": _ENTRIES_HALTED,
+                                                "trade_mode": _TRADE_MODE,
+                                                "trade_mode_prev": _TRADE_MODE_PREV}), encoding="utf-8")
         return True
     except OSError:
         return False
@@ -123,10 +144,12 @@ TG_OFF_BOTTOM_MAX = 35.0
 
 # ---------------------------------------------------------------- 实盘开关（默认关闭）
 # v1.4.0：下单函数已实现，但默认仍不下真单。
-# 真正发单必须同时满足三条，缺一不可：
-#   LIVE_TRADING=true（默认 false） AND DRY_RUN=false（默认 true）
-#   AND BINANCE_API_KEY + BINANCE_API_SECRET 都已由用户自己在 Render 设好。
-# 只要有一条不满足，就只做模拟 / 演练，绝不调用币安下单接口。
+# v2.0.0-p15：真正发单必须同时满足三条，缺一不可：
+#   交易模式是 demo 或 live（默认 paper） AND DRY_RUN=false（默认 true）
+#   AND 对应那套 OKX 密钥（demo 用 OKX_DEMO_API_*，live 用 OKX_API_*）已齐全。
+# 模式由看板三档切换，持久化在设置文件和数据库；OKX_DEMO 环境变量只在
+# 首次启动、没有任何模式记录时决定默认模式，之后改它不再切换环境。
+# 只要有一条不满足，就只做模拟 / 演练，绝不调用 OKX 下单接口。
 # 用户原话是“先不下”，所以出厂状态就是 DRY_RUN=true，只演练不发单。
 BINANCE_FAPI_BASE = "https://fapi.binance.com"
 # 实盘白名单：BTC/ETH/SOL/XRP/DOGE 永续。Meme BSC 土狗不在币安合约
@@ -628,9 +651,11 @@ _LIVE_LADDER_STATE: dict[str, Any] = {"running": False, "last_run": None,
 
 
 def _live_ladder_cycle() -> dict[str, Any]:
-    """实盘阶梯保护监控（v2.0.0-p12）：每 60 秒随模拟盘引擎一起跑。
+    """实盘阶梯保护监控（v2.0.0-p15）：每 60 秒随模拟盘引擎一起跑。
 
-    只动真格的条件：实盘开关开着且 DRY_RUN=false。开关关着或 DRY_RUN=true
+    只动真格的条件：交易模式是 demo 或 live 且 DRY_RUN=false（门禁走
+    _live_trading_status()，它按模式 + 开关镜像 + DRY_RUN + 密钥算；
+    paper 模式下 live_trading 为 False，直接返回）。开关关着或 DRY_RUN=true
     时绝不碰 OKX（连 amend 也不调），直接返回。监控里任何异常都只记错误
     返回，不把引擎线程带死。halt（停止新开仓）只拦开新单，不拦保护性移止损。
     """
@@ -952,50 +977,59 @@ def _dry_run_enabled() -> bool:
 
 
 def _okx_key_set() -> str:
-    """当前走哪个环境：OKX_DEMO=true 就是模拟盘，false 就是实盘。模拟盘只用
-    模拟盘密钥，实盘只用实盘密钥，两套密钥绝不混用、不回退。"""
-    return "demo" if _env_bool("OKX_DEMO", False) else "live"
+    """当前走哪个环境：由交易模式决定（v2.0.0-p15 起不再读 OKX_DEMO）。
+    demo 模式用模拟盘密钥，live/paper 用实盘密钥；paper 不下单，返回 live
+    只是只读调用的默认身份。两套密钥绝不混用、不回退。"""
+    return "demo" if _TRADE_MODE == "demo" else "live"
 
 
-def _okx_creds() -> tuple[str, str, str]:
-    """v2.0.0-p12：模拟盘只用模拟盘密钥（OKX_DEMO_API_KEY/SECRET/PASSPHRASE），
-    实盘只用实盘密钥（OKX_API_KEY/SECRET/PASSPHRASE）。模拟盘密钥不全时返回
-    空元组，让服务拒绝下单——绝不用实盘密钥代替，避免两套密钥串环境。"""
-    if _env_bool("OKX_DEMO", False):
+def _okx_creds_for(mode: str) -> tuple[str, str, str]:
+    """指定模式用的那套密钥。demo 只认模拟盘三件套，不全就返回空元组，
+    绝不用实盘密钥代替；live/paper 只认实盘三件套。"""
+    if mode == "demo":
         return (os.environ.get("OKX_DEMO_API_KEY", ""), os.environ.get("OKX_DEMO_API_SECRET", ""),
                 os.environ.get("OKX_DEMO_API_PASSPHRASE", ""))
     return (os.environ.get("OKX_API_KEY", ""), os.environ.get("OKX_API_SECRET", ""),
             os.environ.get("OKX_API_PASSPHRASE", ""))
 
 
-def _live_trading_status() -> dict[str, Any]:
-    """v1.9.0：实盘需要三件事同时成立，缺一就只做模拟。
+def _okx_creds() -> tuple[str, str, str]:
+    """v2.0.0-p15：按当前交易模式取密钥（_okx_creds_for 的当前模式版）。
+    模拟盘密钥不全时返回空元组，让服务拒绝下单——绝不用实盘密钥代替，
+    避免两套密钥串环境（p12 的严格分离规则不变）。"""
+    return _okx_creds_for(_TRADE_MODE)
 
-    LIVE_TRADING=true、DRY_RUN=false、OKX_API_KEY/SECRET/PASSPHRASE 齐全。
-    OKX_DEMO=true 时走 OKX 模拟盘环境（x-simulated-trading），用于联调。
-    本服务不实现提现。
+
+def _live_trading_status() -> dict[str, Any]:
+    """v2.0.0-p15：实盘门禁按交易模式走。
+
+    paper → 只做模拟，不下单；demo → 要求模拟盘密钥齐全 + DRY_RUN=false，
+    下单走 OKX 模拟盘环境；live → 要求实盘密钥齐全 + DRY_RUN=false，下单
+    走真实 OKX。OKX_DEMO 环境变量不再决定环境，只在首次启动迁移默认时
+    用一次。requested 读 _LIVE_ENABLED（模式的同步镜像）；本服务不实现提现。
     """
     requested = _LIVE_ENABLED
     dry_run = _dry_run_enabled()  # 阶段 6：未设置 DRY_RUN 时按 true 处理（默认只演练），与文档一致
     k, sec, pw = _okx_creds()
     base = {"exchange": "OKX", "live_trading_requested": requested, "dry_run": dry_run,
-            "okx_demo": _env_bool("OKX_DEMO", False), "okx_key_set": _okx_key_set(),
+            "trade_mode": _TRADE_MODE,
+            "okx_demo": _TRADE_MODE == "demo", "okx_key_set": _okx_key_set(),
             "live_trading_hard_locked": False}
     if not requested:
-        return {**base, "live_trading": False, "paper_only": True,
-                "reason": "实盘开关未开启，只做模拟"}
+        why = "纸面模式，不下单" if _TRADE_MODE == "paper" else "实盘开关未开启，只做模拟"
+        return {**base, "live_trading": False, "paper_only": True, "reason": why}
     if dry_run:
         return {**base, "live_trading": False, "paper_only": True,
                 "reason": "环境变量 DRY_RUN=true，强制只演练；删掉它或设为 false 才能真下单"}
     if not (k and sec and pw):
-        if base["okx_demo"]:
+        if _TRADE_MODE == "demo":
             why = "模拟盘密钥 OKX_DEMO_API_KEY/SECRET/PASSPHRASE 未齐全，仍按模拟跑（绝不用实盘密钥代替）"
         else:
             why = "实盘密钥 OKX_API_KEY/SECRET/PASSPHRASE 未齐全，仍按模拟跑"
         return {**base, "live_trading": False, "paper_only": True, "reason": why}
     return {**base, "live_trading": True, "paper_only": False,
             "reason": "实盘已开启：信号通过风控后自动在 OKX 下单"
-                      + ("（OKX 模拟盘环境）" if base["okx_demo"] else "")}
+                      + ("（OKX 模拟盘环境）" if _TRADE_MODE == "demo" else "")}
 
 
 def _round_down_qty(qty: float, step: float) -> float:
@@ -1091,7 +1125,7 @@ def _okx_call(method: str, path: str, params: Optional[dict] = None,
                                      hashlib.sha256).digest()).decode()
     headers = {"OK-ACCESS-KEY": key, "OK-ACCESS-SIGN": sign, "OK-ACCESS-TIMESTAMP": ts,
                "OK-ACCESS-PASSPHRASE": passphrase, "Content-Type": "application/json"}
-    if _env_bool("OKX_DEMO", False):
+    if _TRADE_MODE == "demo":
         headers["x-simulated-trading"] = "1"
     r = requests.request(method, OKX_REST + req_path, headers=headers,
                          data=body_s or None, timeout=15)
@@ -1259,7 +1293,7 @@ def execute_live_order(preview: dict[str, Any], signal_id: str = "") -> dict[str
                 "exchange": "OKX", "instId": inst, "side": preview["side"], "ord_id": ord_id,
                 "filled_contracts": filled, "avg_fill_price": avg_px, "entry_fee_usdt": fee_paid, "leverage": lever,
                 "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
-                "algo_ids": algo_ids, "okx_demo": _env_bool("OKX_DEMO", False),
+                "algo_ids": algo_ids, "okx_demo": _TRADE_MODE == "demo",
                 "live_position_recorded": record_error is None, "live_record_error": record_error,
                 "reason": "实盘已开仓并挂好止损/止盈"}
     except Exception as exc:
@@ -1608,6 +1642,7 @@ def _engine_loop() -> None:
 
 @app.on_event("startup")
 def _start_paper_engine() -> None:
+    _load_trade_mode()
     if _env_bool("PAPER_ENGINE_AUTORUN", True) and not _ENGINE_STATE["running"]:
         threading.Thread(target=_engine_loop, name="paper-engine", daemon=True).start()
 
@@ -2172,6 +2207,100 @@ def _load_halt() -> None:
         pass
 
 
+def _upsert_trade_mode_rows(conn, now: str) -> None:
+    """把当前模式和上次非 paper 模式写进 strategy_state（__trade_mode__ /
+    __trade_mode_prev__ 行）。调用方负责 commit。"""
+    if conn.execute("SELECT 1 FROM strategy_state WHERE strategy='__trade_mode__'").fetchone():
+        conn.execute("UPDATE strategy_state SET status=?,updated_at=? WHERE strategy='__trade_mode__'",
+                     (_TRADE_MODE, now))
+    else:
+        conn.execute("INSERT INTO strategy_state(strategy,status,reason,updated_at) VALUES('__trade_mode__',?,NULL,?)",
+                     (_TRADE_MODE, now))
+    if _TRADE_MODE_PREV:
+        if conn.execute("SELECT 1 FROM strategy_state WHERE strategy='__trade_mode_prev__'").fetchone():
+            conn.execute("UPDATE strategy_state SET status=?,updated_at=? WHERE strategy='__trade_mode_prev__'",
+                         (_TRADE_MODE_PREV, now))
+        else:
+            conn.execute("INSERT INTO strategy_state(strategy,status,reason,updated_at) VALUES('__trade_mode_prev__',?,NULL,?)",
+                         (_TRADE_MODE_PREV, now))
+
+
+def _set_trade_mode(mode: str) -> bool:
+    """切交易模式并持久化（设置文件 + 数据库 __trade_mode__ 行），记一条
+    TRADE_MODE_CHANGED 事件。切到非 paper 时记住它为上次模式；切到 paper
+    时记住当前非 paper 模式，供 /live/switch 恢复用。halt 不动。
+    返回设置文件是否写成功；数据库写失败不抛错（文件已写，重启会再同步）。"""
+    global _TRADE_MODE, _TRADE_MODE_PREV, _LIVE_ENABLED
+    if mode not in TRADE_MODES:
+        raise ValueError(f"trade_mode 只能是 paper/demo/live，收到 {mode!r}")
+    prev_mode = _TRADE_MODE
+    if mode in ("demo", "live"):
+        _TRADE_MODE_PREV = mode
+    elif prev_mode in ("demo", "live"):
+        _TRADE_MODE_PREV = prev_mode
+    _TRADE_MODE = mode
+    _LIVE_ENABLED = mode != "paper"
+    persisted = _save_settings()
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            _upsert_trade_mode_rows(conn, _now_iso())
+            _paper_event(conn, None, "TRADE_MODE_CHANGED", {"mode": mode, "prev_mode": prev_mode})
+            conn.commit()
+    except Exception:
+        pass
+    return persisted
+
+
+def _load_trade_mode() -> None:
+    """启动时加载交易模式：数据库 __trade_mode__ 行优先，其次设置文件，
+    两者都没有时按 _LIVE_ENABLED + OKX_DEMO 迁移（只在首次启动用），
+    默认 paper。迁移结果会持久化，之后改 OKX_DEMO 不再切换环境。"""
+    global _TRADE_MODE, _TRADE_MODE_PREV, _LIVE_ENABLED
+    db_mode = None
+    db_prev = None
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            row = conn.execute("SELECT status FROM strategy_state WHERE strategy='__trade_mode__'").fetchone()
+            if row:
+                db_mode = row["status"]
+            prow = conn.execute("SELECT status FROM strategy_state WHERE strategy='__trade_mode_prev__'").fetchone()
+            if prow:
+                db_prev = prow["status"]
+    except Exception:
+        pass
+    if db_mode in TRADE_MODES:
+        _TRADE_MODE = db_mode
+    else:
+        try:
+            saved = json.loads(AI_SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved.get("trade_mode"), str) and saved["trade_mode"] in TRADE_MODES:
+                _TRADE_MODE = saved["trade_mode"]
+            elif _LIVE_ENABLED:
+                _TRADE_MODE = "demo" if _env_bool("OKX_DEMO", False) else "live"
+            else:
+                _TRADE_MODE = "paper"
+        except (OSError, ValueError):
+            if _LIVE_ENABLED:
+                _TRADE_MODE = "demo" if _env_bool("OKX_DEMO", False) else "live"
+            else:
+                _TRADE_MODE = "paper"
+    if db_prev in ("demo", "live"):
+        _TRADE_MODE_PREV = db_prev
+    elif _TRADE_MODE in ("demo", "live"):
+        _TRADE_MODE_PREV = _TRADE_MODE
+    _LIVE_ENABLED = _TRADE_MODE != "paper"
+    _save_settings()
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            _upsert_trade_mode_rows(conn, _now_iso())
+            conn.commit()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- 策略竞争：只开模拟仓
 def _lab_open(sig: dict[str, Any], price: Optional[float]) -> dict[str, Any]:
     name, sym, side = sig["strategy"], sig["symbol"], sig["side"]
@@ -2259,6 +2388,7 @@ def _lab_loop() -> None:
 @app.on_event("startup")
 def _start_strategy_lab() -> None:
     _load_halt()
+    _load_trade_mode()
     if not _LAB["running"]:
         threading.Thread(target=_lab_loop, name="strategy-lab", daemon=True).start()
 
@@ -2391,7 +2521,7 @@ def _emergency_close_paper() -> list[dict[str, Any]]:
 
 def _emergency_close_live() -> dict[str, Any]:
     """平掉 OKX 账户全部永续持仓并撤掉未触发的 OCO 保护单。只平仓，不开仓。
-    注意：这段没有对真实 OKX 联调过，只做了离线单测；第一次请先在 OKX_DEMO=true 的模拟盘环境试。"""
+    注意：这段没有对真实 OKX 联调过，只做了离线单测；第一次请先在看板切到模拟盘模式试。"""
     if not all(_okx_creds()):
         return {"attempted": False, "reason": "未配置 OKX 凭据，没有操作实盘"}
     out: dict[str, Any] = {"attempted": True, "closed": [], "errors": [], "algos_cancelled": 0, "remaining": None}
@@ -2860,35 +2990,91 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
             "reason": live_result.get("reason"), "live_result": live_result, **record}
 
 
-@app.post("/live/switch")
-def live_switch(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
-    """实盘开关入口：{"enabled": true/false}。需要管理令牌；开启还要求 OKX Key 已配置。"""
-    global _LIVE_ENABLED
-    token = _admin_token()
-    if not token:
-        return JSONResponse(status_code=503, content={"ok": False, "reason": "NEXUS_ADMIN_TOKEN 未配置"})
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, token):
-        return JSONResponse(status_code=401, content={"ok": False, "reason": "管理令牌不正确"})
-    enabled = (payload or {}).get("enabled")
-    if not isinstance(enabled, bool):
-        return JSONResponse(status_code=400, content={"ok": False, "reason": "enabled 必须是 true/false"})
-    if enabled and not all(_okx_creds()):
-        return JSONResponse(status_code=400, content={"ok": False,
-                            "reason": "Render 里还没配齐 OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE"})
-    if enabled:
+def _switch_trade_mode(target: str) -> tuple[bool, dict[str, Any], int]:
+    """验证并切换交易模式（供 POST /trade/mode 与 POST /live/switch 共用）。
+
+    切到 demo/live 时：先查目标那套密钥是否齐全，再在 _LIVE_LOCK 内临时切到
+    目标模式读一次 OKX 账户配置并做权限检查（临时切换期间 _LIVE_LOCK 拦住
+    所有 OKX 写操作，不会误下单）；失败就恢复原模式。切到 paper 永远允许。
+    返回 (ok, body, http_status)。"""
+    global _TRADE_MODE, _LIVE_ENABLED
+    if target not in TRADE_MODES:
+        return False, {"ok": False, "reason": "mode 只能是 paper/demo/live"}, 400
+    if target == "paper":
+        persisted = _set_trade_mode("paper")
+        return True, {"ok": True, "persisted": persisted, "trade_mode": "paper",
+                      "live_enabled": False, "status": _live_trading_status()}, 200
+    k, sec, pw = _okx_creds_for(target)
+    if not (k and sec and pw):
+        if target == "demo":
+            why = "模拟盘密钥 OKX_DEMO_API_KEY/SECRET/PASSPHRASE 未齐全，请先在 Render 配齐"
+        else:
+            why = "实盘密钥 OKX_API_KEY/SECRET/PASSPHRASE 未齐全，请先在 Render 配齐"
+        return False, {"ok": False, "reason": why}, 400
+    old_mode = _TRADE_MODE
+    with _LIVE_LOCK:
+        _TRADE_MODE = target  # 临时切过去，让 _okx_call 用目标那套密钥读配置
+        _LIVE_ENABLED = True
         try:
             cfg = _okx_call("GET", "/api/v5/account/config")
         except Exception as exc:
-            return JSONResponse(status_code=502, content={"ok": False, "reason": f"读取 OKX 账户配置失败：{type(exc).__name__}"})
+            _TRADE_MODE = old_mode
+            _LIVE_ENABLED = old_mode != "paper"
+            return False, {"ok": False, "reason": f"读取 OKX 账户配置失败：{type(exc).__name__}"}, 502
         if cfg.get("code") != "0" or not cfg.get("data"):
-            return JSONResponse(status_code=400, content={"ok": False, "reason": "读取 OKX 账户配置失败：" + _okx_err(cfg)})
+            _TRADE_MODE = old_mode
+            _LIVE_ENABLED = old_mode != "paper"
+            return False, {"ok": False, "reason": "读取 OKX 账户配置失败：" + _okx_err(cfg)}, 400
         problem = _okx_perm_problem(cfg["data"][0])
         if problem:
-            return JSONResponse(status_code=400, content={"ok": False, "reason": problem})
-    _LIVE_ENABLED = enabled
-    persisted = _save_settings()
-    return {"ok": True, "persisted": persisted, "live_enabled": _LIVE_ENABLED,
-            "status": _live_trading_status()}
+            _TRADE_MODE = old_mode
+            _LIVE_ENABLED = old_mode != "paper"
+            return False, {"ok": False, "reason": problem}, 400
+        persisted = _set_trade_mode(target)
+    return True, {"ok": True, "persisted": persisted, "trade_mode": target,
+                  "live_enabled": True, "status": _live_trading_status()}, 200
+
+
+@app.post("/trade/mode")
+def set_trade_mode(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """三档交易模式切换：{"mode": "paper"|"demo"|"live"}。需要管理令牌。
+    切到 demo/live 要对应那套密钥齐全 + OKX 账户配置与权限检查通过；
+    切到 paper 永远允许。halt 不受影响。"""
+    denied = _admin_denied(x_admin_token)
+    if denied is not None:
+        return denied
+    mode = (payload or {}).get("mode")
+    if not isinstance(mode, str) or mode not in TRADE_MODES:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "mode 只能是 paper/demo/live"})
+    ok, body, code = _switch_trade_mode(mode)
+    if not ok:
+        return JSONResponse(status_code=code, content=body)
+    return body
+
+
+@app.post("/live/switch")
+def live_switch(payload: dict = Body(...), x_admin_token: Optional[str] = Header(default=None)):
+    """实盘开关入口（兼容老接口）：{"enabled": true/false}。需要管理令牌。
+    v2.0.0-p15 起开关只是三档模式的简写：enabled=false → 切到 paper（并记住
+    当前非 paper 模式为上次模式）；enabled=true → 恢复上次非 paper 模式，
+    没有上次模式时模拟盘密钥齐全就 demo，否则 live。检查按目标模式那套密钥做。"""
+    denied = _admin_denied(x_admin_token)
+    if denied is not None:
+        return denied
+    enabled = (payload or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "enabled 必须是 true/false"})
+    if not enabled:
+        target = "paper"
+    else:
+        target = _TRADE_MODE_PREV
+        if target not in ("demo", "live"):
+            target = "demo" if all(_okx_creds_for("demo")) else "live"
+    ok, body, code = _switch_trade_mode(target)
+    if not ok:
+        return JSONResponse(status_code=code, content=body)
+    return body
+
 
 
 # ---------------------------------------------------------------- OKX 手续费

@@ -1,4 +1,55 @@
-# NEXUS QUANT v2.0.0-p14 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v2.0.0-p15 — OKX only / Supabase PostgreSQL persistence
+
+## v2.0.0-p15 看板三档交易模式（关/模拟盘/实盘，基于 p14）
+
+用户说：切换实盘就下实盘了。p14 之前下单环境由 Render 变量 OKX_DEMO
+决定（true=模拟盘，false=实盘），看板开关只管下不下单——开关开了也
+只能下模拟单，想下真单得去 Render 改变量再重新部署。本版把环境选择
+权交给看板上的三档模式切换。
+
+**改了什么**
+
+- 新增交易模式 `paper` | `demo` | `live`：paper 只记纸面账本不下 OKX
+  单；demo 下单走 OKX 模拟盘环境 + 模拟盘密钥；live 下单走真实 OKX +
+  实盘密钥。模式是下单环境的唯一控制。
+- 模式跨重启持久化，照抄 halt 旗标的写法：设置文件（`trade_mode` /
+  `trade_mode_prev` 字段）+ 数据库 `strategy_state` 的 `__trade_mode__` /
+  `__trade_mode_prev__` 行，切模式记一条 `TRADE_MODE_CHANGED` 事件。
+- 启动加载 `_load_trade_mode()`：数据库行优先，其次设置文件，两者都
+  没有时按旧开关 + OKX_DEMO 迁移（开关关 → paper；开关开且
+  OKX_DEMO=true → demo；开关开且 OKX_DEMO=false → live），默认 paper。
+  线上当前开关是关的，部署完默认 paper，不会突然下单。
+- 下单环境改走模式：`_okx_key_set()` 返回模式（demo/live，paper 返回
+  live 作只读默认身份）；`_okx_creds()` 按模式取密钥（新增
+  `_okx_creds_for(mode)`，demo 只认模拟盘三件套，不全返回空元组，绝不
+  用实盘密钥代替，p12 严格分离规则不变）；`_okx_call` 只在 demo 模式
+  加 `x-simulated-trading: 1` 头，不再读 OKX_DEMO；`_live_trading_status()`
+  按模式重写门禁（paper → live_trading False、理由“纸面模式，不下单”；
+  demo/live 要求对应那套密钥齐全 + DRY_RUN=false），新增 `trade_mode`
+  字段，`okx_demo` 改为 mode==demo。实盘阶梯监控的门禁走同一个状态，
+  paper 模式不跑，demo/live 才跑（跑在哪个环境就改哪个环境的 OCO）。
+- 新接口 `POST /trade/mode`（管理令牌校验同 `/live/switch`）：body
+  `{mode}`，非法 mode 返回 400；切 demo/live 要求对应那套密钥齐全
+  （不全 400，点名缺哪套），并读一次 OKX 账户配置 + `_okx_perm_problem`
+  权限检查（有问题 400）；切 paper 永远允许。检查期间用 `_LIVE_LOCK`
+  串住 OKX 写操作，失败恢复原模式。
+- `POST /live/switch` 保留兼容：enabled=false → 切 paper（并记住当前
+  非 paper 模式为上次模式）；enabled=true → 恢复上次非 paper 模式，
+  没有上次模式时模拟盘密钥齐全就 demo，否则 live。检查按目标模式那套
+  密钥做。
+- 看板：原来的实盘开关换成三档按钮（纸面 / 模拟盘 / 实盘），调
+  `POST /trade/mode`；切实盘保留 confirm（“确认切到实盘？之后信号会
+  用真钱自动下单。”），切模拟盘加温和 confirm，切纸面不用 confirm；
+  顶部状态和“交易模式”面板按 `/health` 的 `trade_mode` 显示。
+
+**没改的**
+
+- halt 独立：切模式不清除 halt；`entries_halted` 仍然拦新开仓（纸面
+  和实盘都拦），直到用户在看板点恢复开仓。
+- p13 的 6 仓上限、p14 的保证金模式、阶梯/影线/TP1/TP2、实盘 5 仓上限、
+  单笔 4% 风险、webhook 鉴权一律不动；DRY_RUN=false 仍是下单前提。
+- OKX_DEMO 环境变量只决定首次默认模式；首次启动后模式以看板为准，
+  改 OKX_DEMO 不再切换环境。真单只在用户在看板切到实盘后才下。
 
 本版本基于用户上传的 `gongzuo-main 3.zip`（原始项目 v1.9.3）修改。交易市场仍仅使用 OKX USDT 线性永续合约；模拟交易账本现支持 Supabase PostgreSQL，未配置数据库时继续兼容 SQLite 本地开发。
 
@@ -96,6 +147,9 @@
 
 **注意**：`OKX_DEMO=true` 只是换环境，不换开关逻辑。实盘开关没开时仍然只做模拟；
 开了之后才下单，只不过下在模拟盘环境。
+
+**v2.0.0-p15 起**：OKX_DEMO 只决定首次启动的默认模式（见 p15 节）；首次启动后
+模式以看板三档切换为准，改 OKX_DEMO 不再切换环境。想下真单，在看板切到实盘。
 
 ## v2.0.0-p11 实盘阶梯保护（基于 p10，只动实盘监控，不改开仓）
 

@@ -387,8 +387,8 @@ class PaperSlimTests(unittest.TestCase):
         self.assertEqual(dashboard_ledger_values(slim), dashboard_ledger_values(full))
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p14")
-        self.assertEqual(main.health()["version"], "2.0.0-p14")
+        self.assertEqual(main.VERSION, "2.0.0-p15")
+        self.assertEqual(main.health()["version"], "2.0.0-p15")
 
 
 HEALTH_TOP_KEYS = {
@@ -416,7 +416,7 @@ class HealthCacheTests(unittest.TestCase):
         self.assertFalse(resp["cached"])
         self.assertEqual(resp["cache_age_seconds"], 0.0)
         self.assertEqual(set(resp.keys()), HEALTH_TOP_KEYS)
-        self.assertEqual(resp["version"], "2.0.0-p14")
+        self.assertEqual(resp["version"], "2.0.0-p15")
         self.assertTrue(resp["paper_db_connected"])
         self.assertEqual(db.call_count, 1)
 
