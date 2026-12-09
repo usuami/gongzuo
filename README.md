@@ -1,4 +1,47 @@
-# NEXUS QUANT v2.0.0-p15 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v2.0.0-p16 — OKX only / Supabase PostgreSQL persistence
+
+## v2.0.0-p16 看板新增“实盘持仓”面板（基于 p15）
+
+用户问：下单后这里能看到吗？——看板之前只有“模拟盘账本”面板（内部
+纸面账本）。切到模拟盘/实盘后，工作台信号下的是 OKX 里的真单（模拟盘
+环境或实盘环境），只记在数据库 live_positions 表里，看板上没有任何地
+方显示。本版把 OKX 的实际持仓搬上看板。
+
+**改了什么**
+
+- 新接口 `GET /live/positions`（只读，不需要管理令牌，跟 /paper、
+  /health 一样是看板读数接口）：数据库 live_positions OPEN 行 + OKX
+  持仓（/api/v5/account/positions，SWAP）对账。匹配上的用数据库的入
+  场/止损/TP1/TP2/开仓时间 + OKX 的现价/未实现盈亏/杠杆/保证金/强平
+  价；OKX 上有、数据库没有的标 `unknown: true`（可能是用户手动开的
+  仓，阶梯保护不接管）；数据库 OPEN 行在 OKX 上找不到的标 `stale: true`
+  （可能已平，待同步），照常返回、不删数据库行。返回含 trade_mode、
+  okx_key_set、reading_account（demo 模式读模拟盘，live/paper 模式读实
+  盘）、positions、unknown_count、stale_count、okx_unavailable、
+  cached、checked_at。
+- OKX 读失败（code != "0" 或抛异常，或密钥未配置）时不返回 500：返回
+  数据库 OPEN 行（现价用数据库 last_price/best_price，未实现盈亏
+  空），okx_unavailable=true 并附 reason；OKX 读失败时 stale 保持
+  False（读不到不能断定仓已平）。
+- 30 秒内存缓存（仿照 _FEE_CACHE）：只缓存 OKX 读成功的那次结果，失
+  败不缓存；模式切换后缓存失效（缓存里记了模式）。
+- 看板：在“模拟盘账本”面板后面新增“实盘持仓”面板（LIVE POSITIONS），
+  load() 里并行多拉一个 /live/positions（失败不拖垮整轮同步）；每条仓
+  一行显示币种/方向/数量/入场/现价/未实现盈亏，下一行显示止损/TP1/
+  TP2/杠杆/强平价/开仓时间；unknown 加“非本服务开仓，阶梯保护不接
+  管”，stale 加“OKX 上无此持仓（可能已平）”，okx_unavailable 时顶部
+  提示“OKX 持仓读取失败，显示数据库记录”，空仓显示“当前没有 OKX 持
+  仓。”，顶部显示“当前读取：OKX 模拟盘/实盘”。
+- 顺带修显示小 bug：纸面账本渲染里持仓数量写死 `/ 5`，改成 `/ 6`（p13
+  起纸面上限是 6 仓）。
+
+**没改的**
+
+- 只读面板：不下单、不改仓、不撤单、不动阶梯、不动纸面账本、不动交易
+  模式切换、不动 webhook 鉴权。
+- paper 模式下读的是实盘账户的持仓，只读不交易（p15 定好的只读默认身
+  份）。
+- OKX 读失败时显示数据库记录并标明，不静默造数。
 
 ## v2.0.0-p15 看板三档交易模式（关/模拟盘/实盘，基于 p14）
 

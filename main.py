@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p15，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p16，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -37,7 +37,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p15"
+VERSION = "2.0.0-p16"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -2599,6 +2599,147 @@ def signals_score(symbol: str = "BTCUSDT") -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+# ---------------------------------------------------------------- 实盘持仓只读快照（v2.0.0-p16）
+_LIVE_POSITIONS_CACHE_TTL_SECONDS = 30
+_LIVE_POSITIONS_CACHE: dict[str, Any] = {"at": 0.0, "data": None, "mode": None}
+_LIVE_POSITIONS_CACHE_LOCK = threading.Lock()
+
+
+def _okx_pos_side(row: dict[str, Any]) -> str:
+    """OKX 持仓行转 LONG/SHORT：long_short 模式看 posSide，net 模式看 pos 正负。"""
+    ps = str(row.get("posSide") or "").lower()
+    if ps == "long":
+        return "LONG"
+    if ps == "short":
+        return "SHORT"
+    try:
+        return "LONG" if float(row.get("pos") or 0) > 0 else "SHORT"
+    except (TypeError, ValueError):
+        return "LONG"
+
+
+def _live_positions_snapshot() -> dict[str, Any]:
+    """实盘持仓只读快照：数据库 live_positions OPEN 行 + OKX 持仓对账。
+
+    只读，不下单、不改仓、不撤单。paper 模式读实盘账户（p15 定好的只读默认
+    身份），demo 模式读模拟盘。OKX 读失败时返回数据库记录并标 okx_unavailable；
+    只有 OKX 读成功、数据库行在 OKX 上找不到时才标 stale（OKX 读失败时不
+    能断定仓已平，stale 保持 False）。数据库行从不删除。
+    """
+    _paper_init()
+    mode = _TRADE_MODE
+    reading = "demo" if mode == "demo" else "live"
+
+    def _f(v: Any) -> Optional[float]:
+        try:
+            return float(v) if v is not None and v != "" else None
+        except (TypeError, ValueError):
+            return None
+
+    with _paper_connect() as conn:
+        db_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM live_positions WHERE status='OPEN' ORDER BY id DESC").fetchall()]
+    db_by_key = {(r.get("inst_id"), r.get("side")): r for r in db_rows}
+    positions: list[dict[str, Any]] = []
+    unknown_count = 0
+    stale_count = 0
+    okx_unavailable = False
+    reason: Optional[str] = None
+    okx_rows: list[dict[str, Any]] = []
+    if not all(_okx_creds()):
+        okx_unavailable = True
+        reason = "OKX 密钥未配置，无法读取 OKX 持仓"
+    else:
+        try:
+            resp = _okx_call("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+        except Exception as exc:
+            resp = None
+            okx_unavailable = True
+            reason = f"读取 OKX 持仓异常：{type(exc).__name__}"
+        if resp is not None:
+            if resp.get("code") != "0":
+                okx_unavailable = True
+                reason = "读取 OKX 持仓失败：" + _okx_err(resp)
+            else:
+                for x in resp.get("data") or []:
+                    try:
+                        if abs(float(x.get("pos") or 0)) > 0:
+                            okx_rows.append(x)
+                    except (TypeError, ValueError):
+                        continue
+    matched_keys: set[tuple[str, str]] = set()
+    for x in okx_rows:
+        inst = str(x.get("instId") or "")
+        side = _okx_pos_side(x)
+        symbol = market_router.normalize_symbol(inst)
+        rec = db_by_key.get((inst, side))
+        try:
+            qty = abs(float(x.get("pos") or 0))
+        except (TypeError, ValueError):
+            qty = 0.0
+        if rec is not None:
+            matched_keys.add((inst, side))
+            positions.append({
+                "symbol": rec.get("symbol") or symbol, "inst_id": inst, "side": side,
+                "entry": _f(rec.get("entry")),
+                "last_price": _f(x.get("last")) if _f(x.get("last")) is not None else _f(rec.get("last_price")),
+                "unrealized_pnl_usdt": _f(x.get("upl")),
+                "quantity": _f(rec.get("quantity")), "remaining_qty": _f(rec.get("remaining_qty")),
+                "leverage": _f(x.get("lever")), "margin_usdt": _f(x.get("margin")),
+                "liq_price": _f(x.get("liqPx")),
+                "stop": _f(rec.get("stop")), "tp1": _f(rec.get("tp1")), "tp2": _f(rec.get("tp2")),
+                "ladder_level": _f(rec.get("ladder_level")), "opened_at": rec.get("opened_at"),
+                "unknown": False, "stale": False,
+            })
+        else:
+            unknown_count += 1
+            opened = None
+            try:
+                ct = int(x.get("cTime") or 0)
+                if ct:
+                    opened = datetime.fromtimestamp(ct / 1000, timezone.utc).isoformat()
+            except (TypeError, ValueError):
+                opened = None
+            positions.append({
+                "symbol": symbol, "inst_id": inst, "side": side,
+                "entry": _f(x.get("avgPx")), "last_price": _f(x.get("last")),
+                "unrealized_pnl_usdt": _f(x.get("upl")),
+                "quantity": qty, "remaining_qty": qty,
+                "leverage": _f(x.get("lever")), "margin_usdt": _f(x.get("margin")),
+                "liq_price": _f(x.get("liqPx")),
+                "stop": None, "tp1": None, "tp2": None,
+                "ladder_level": None, "opened_at": opened,
+                "unknown": True, "stale": False,
+            })
+    for r in db_rows:
+        key = (r.get("inst_id"), r.get("side"))
+        if key in matched_keys:
+            continue
+        stale = not okx_unavailable
+        if stale:
+            stale_count += 1
+        positions.append({
+            "symbol": r.get("symbol"), "inst_id": r.get("inst_id"), "side": r.get("side"),
+            "entry": _f(r.get("entry")),
+            "last_price": _f(r.get("last_price")) if _f(r.get("last_price")) is not None else _f(r.get("best_price")),
+            "unrealized_pnl_usdt": None,
+            "quantity": _f(r.get("quantity")), "remaining_qty": _f(r.get("remaining_qty")),
+            "leverage": None, "margin_usdt": None, "liq_price": None,
+            "stop": _f(r.get("stop")), "tp1": _f(r.get("tp1")), "tp2": _f(r.get("tp2")),
+            "ladder_level": _f(r.get("ladder_level")), "opened_at": r.get("opened_at"),
+            "unknown": False, "stale": stale,
+        })
+    out: dict[str, Any] = {"ok": True, "trade_mode": mode, "okx_key_set": _okx_key_set(),
+                           "reading_account": reading, "positions": positions,
+                           "unknown_count": unknown_count, "stale_count": stale_count,
+                           "okx_unavailable": okx_unavailable,
+                           "cached": False, "cache_age_seconds": 0.0,
+                           "checked_at": _now_iso()}
+    if reason is not None:
+        out["reason"] = reason
+    return out
+
+
 @app.get("/paper")
 def paper() -> dict[str, Any]:
     """v1.8.0 persistent SQLite paper ledger. v2.0.0-p8：60 秒快照缓存。"""
@@ -2620,6 +2761,35 @@ def paper() -> dict[str, Any]:
                 "error": str(exc), "note": "模拟账本读取失败，请检查 Persistent Disk"}
     with _PAPER_CACHE_LOCK:
         _PAPER_CACHE.update(at=time.time(), data=snap)
+    return snap
+
+
+@app.get("/live/positions")
+def live_positions() -> dict[str, Any]:
+    """v2.0.0-p16：实盘持仓只读快照（数据库 live_positions OPEN 行 + OKX 持仓对账）。
+    只读接口，不需要管理令牌，跟 /paper、/health 一样供看板拉取。30 秒缓存
+    只缓存 OKX 读成功的那次结果（失败不缓存；模式切换后缓存失效）。"""
+    now = time.time()
+    with _LIVE_POSITIONS_CACHE_LOCK:
+        data = _LIVE_POSITIONS_CACHE["data"]
+        if (data is not None and _LIVE_POSITIONS_CACHE.get("mode") == _TRADE_MODE
+                and now - _LIVE_POSITIONS_CACHE["at"] < _LIVE_POSITIONS_CACHE_TTL_SECONDS):
+            out = dict(data)
+            out["cached"] = True
+            out["cache_age_seconds"] = round(now - _LIVE_POSITIONS_CACHE["at"], 1)
+            return out
+    try:
+        snap = _live_positions_snapshot()
+    except Exception as exc:
+        return {"ok": False, "trade_mode": _TRADE_MODE, "okx_key_set": _okx_key_set(),
+                "reading_account": "demo" if _TRADE_MODE == "demo" else "live",
+                "positions": [], "unknown_count": 0, "stale_count": 0,
+                "okx_unavailable": True,
+                "reason": f"读取实盘持仓失败：{type(exc).__name__}: {exc}",
+                "cached": False, "cache_age_seconds": 0.0, "checked_at": _now_iso()}
+    if not snap.get("okx_unavailable"):
+        with _LIVE_POSITIONS_CACHE_LOCK:
+            _LIVE_POSITIONS_CACHE.update(at=time.time(), data=snap, mode=_TRADE_MODE)
     return snap
 
 
