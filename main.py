@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p16，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p17，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -37,7 +37,7 @@ import strategy_lab
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p16"
+VERSION = "2.0.0-p17"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -2324,6 +2324,17 @@ def _lab_open(sig: dict[str, Any], price: Optional[float]) -> dict[str, Any]:
     return {"opened": bool(res.get("opened")), "reason": res.get("reason"), "signal_id": signal_id}
 
 
+def _strategy_scan_limit() -> int:
+    """v2.0.0-p17：实验室每轮扫描币数。默认 49，覆盖当前全部流动性币池
+    （与 v2 评分表同口径，都是 get_liquid_universe() 按成交额降序），
+    这样评分表上“可开”的币实验室也能看到。环境变量 STRATEGY_SCAN_SYMBOLS
+    可覆盖；非法值回退到默认 49。"""
+    try:
+        return max(1, int(os.environ.get("STRATEGY_SCAN_SYMBOLS", "49")))
+    except ValueError:
+        return 49
+
+
 def _lab_scan_once(bar: int) -> dict[str, Any]:
     out: dict[str, Any] = {"bar": bar, "symbols": 0, "signals": 0, "opened": [], "rejected": [], "skipped": None}
     blocked = _entries_blocked()
@@ -2338,10 +2349,7 @@ def _lab_scan_once(bar: int) -> dict[str, Any]:
     if not active:
         out["skipped"] = "四个策略都已暂停"
         return out
-    try:
-        limit = max(1, int(os.environ.get("STRATEGY_SCAN_SYMBOLS", "20")))
-    except ValueError:
-        limit = 20
+    limit = _strategy_scan_limit()
     universe = market_router.get_liquid_universe()[:limit]
     tickers = market_router.get_tickers()
     found: list[dict[str, Any]] = []

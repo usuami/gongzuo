@@ -1,4 +1,27 @@
-# NEXUS QUANT v2.0.0-p16 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v2.0.0-p17 — OKX only / Supabase PostgreSQL persistence
+
+## v2.0.0-p17 策略实验室扫描范围 20 → 49（基于 p16）
+
+用户问：v2 评分表上 8 个“可开”，为什么不开单？——根因是两条线断层：
+评分表（signal_scanner.scan）只是只读展示，引擎不从它开单；真正开
+模拟仓的策略实验室（_lab_scan_once）默认只扫成交额最大的前 20 个币，
+而 SOXL 这些币成交额刚过 2000 万门槛、排名一百多开外，实验室根本扫
+不到。12:01 那轮实验室扫了 20 个币，0 个策略信号，0 开仓。
+
+**改了什么**
+
+- `STRATEGY_SCAN_SYMBOLS` 默认从 `20` 改成 `49`，覆盖当前全部流动性
+  币池（与 v2 评分表同口径，都是 get_liquid_universe() 按成交额降序），
+  让评分表上“可开”的币进入实验室视野。抽成 `_strategy_scan_limit()`
+  方便测试；环境变量可覆盖，非法值回退到 49。
+- 实验室仍每小时只跑一次（整点后 90 秒），仍要四个策略方向一致才给
+  信号，再过风控预览（ATR 止损 ≤8%、名义 ≥5U、保证金门、6 仓上限）。
+  扩大只是“有机会”，策略触发了才开，不是看到就开。
+
+**没改的**
+
+- 不动评分表、不动 webhook、不动交易模式、不动纸面账本、不动实盘
+  持仓面板。部署后模式仍是 demo，账本不动。
 
 ## v2.0.0-p16 看板新增“实盘持仓”面板（基于 p15）
 
@@ -545,7 +568,7 @@ p5 的两个不完善之处，已在本版修复：
 | Key | 默认 | 说明 |
 |---|---|---|
 | `STRATEGY_LAB` | `true` | 设 `false` 关闭策略扫描（不再自动开策略模拟仓；淘汰与统计照常） |
-| `STRATEGY_SCAN_SYMBOLS` | `20` | 每次扫描的币数（按成交额从高到低；512MB 实例不建议调大） |
+| `STRATEGY_SCAN_SYMBOLS` | `49` | 每次扫描的币数（按成交额从高到低；默认覆盖当前全部流动性币池；实验室每小时只跑一次，49 个币对 512MB 实例没压力） |
 | `PROMOTE_MIN_TRADES` / `PROMOTE_MIN_PF` / `PROMOTE_MAX_DD_PCT` | `100` / `1.30` / `12` | 晋级门槛 |
 | `PAUSE_LOSS_STREAK` / `PAUSE_WINDOW` / `PAUSE_WINDOW_PF` / `PAUSE_MAX_DD_PCT` | `6` / `20` / `0.8` / `12` | 自动淘汰规则 |
 | `LIVE_REQUIRE_APPROVED` | `true` | 实盘只接受已批准的候选策略 |
