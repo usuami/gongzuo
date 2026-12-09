@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p17，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p18，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,10 +34,11 @@ import review_engine
 import strategies
 import strategy_backtest
 import strategy_lab
+import funnel
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p17"
+VERSION = "2.0.0-p18"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -1882,6 +1883,19 @@ def _log_risk_reject(signal_id: str, symbol: str, direction: str, reason: Option
         pass
 
 
+def _log_validation_reject(signal_id: str, symbol: str, direction: str, reason: Optional[str]) -> None:
+    """p18：工作台信号在校验阶段（BTC 不配合 / 趋势不同向 / 盈亏比 / 价格偏离…）被拒，以前不留痕，
+    开单漏斗看不到这一段。写失败不影响响应。"""
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, signal_id, "SIGNAL_VALIDATION_REJECTED",
+                         {"symbol": symbol, "direction": direction, "reason": reason})
+            conn.commit()
+    except Exception:
+        pass
+
+
 def _log_gate_reject(signal_id: str, symbol: str, direction: str, gate: dict[str, Any]) -> None:
     """v2 门槛拒绝也留痕（paper_events，无需改表），供阶段 4 复盘使用。写失败不影响响应。"""
     try:
@@ -2116,10 +2130,15 @@ def _backtest_evidence() -> dict[str, Optional[dict[str, Any]]]:
 def _strategies_report() -> dict[str, Any]:
     trades, states, ev = _strategy_trades(), _strategy_states(), _backtest_evidence()
     slip, rows = _lab_slippage(), []
+    live_min = market_router.liquidity_live_min()
     for n in strategy_lab.ALL:
-        s = strategy_lab.stats(trades.get(n, []), _AI_CAPITAL_USDT, slip)
+        allt = trades.get(n, [])
+        s = strategy_lab.stats(allt, _AI_CAPITAL_USDT, slip, live_min)  # 全部交易，薄币多扣滑点
+        s_liq = strategy_lab.stats(strategy_lab.liquid_only(allt, live_min), _AI_CAPITAL_USDT, slip, live_min)
+        # 晋级只看实盘流动性档以内的交易：薄币上赚的钱不能当成“实盘也能赚”的证据
         rows.append({"strategy": n, "label": strategies.NAMES.get(n, "本地工作台信号"), **states[n], "stats": s,
-                     "backtest": ev[n], "promotion": strategy_lab.promotion_checks(s, ev[n], states[n]["status"])})
+                     "stats_liquid": s_liq, "thin_trades": s["trades"] - s_liq["trades"],
+                     "backtest": ev[n], "promotion": strategy_lab.promotion_checks(s_liq, ev[n], states[n]["status"])})
     return {"ok": True, "criteria": strategy_lab.criteria(), "pause_rules": strategy_lab.pause_rules(),
             "strategies": rows,
             "lab": {k: _LAB[k] for k in ("running", "last_scan", "last_result", "last_error")},
@@ -2138,7 +2157,7 @@ def _strategy_autopause() -> list[dict[str, Any]]:
         rows = trades.get(n, [])
         if st["status"] == strategy_lab.ACTIVE and st["updated_at"]:
             rows = [t for t in rows if str(t.get("closed_at") or "") > st["updated_at"]]
-        reason = strategy_lab.pause_reason(rows, _AI_CAPITAL_USDT, _lab_slippage())
+        reason = strategy_lab.pause_reason(rows, _AI_CAPITAL_USDT, _lab_slippage(), market_router.liquidity_live_min())
         if reason:
             _set_strategy_state(n, strategy_lab.PAUSED, "自动淘汰：" + reason, event="STRATEGY_PAUSED")
             changed.append({"strategy": n, "reason": reason})
@@ -2314,7 +2333,7 @@ def _lab_open(sig: dict[str, Any], price: Optional[float]) -> dict[str, Any]:
             _log_risk_reject(signal_id, sym, side, preview.get("reason"))
             return {"opened": False, "reason": preview.get("reason")}
         record = {"signal_id": signal_id, "symbol": sym, "direction": side, "source": "strategy-lab",
-                  "strategy": name, "strategy_reason": sig["reason"],
+                  "strategy": name, "strategy_reason": sig["reason"], "liq_24h": sig.get("liq"),
                   "entry": preview["entry"], "stop": preview["stop"], "tp1": preview["tp1"], "tp2": preview["tp2"],
                   "reward_risk": preview["reward_risk"], "risk_usdt": preview["risk_usdt"],
                   "nominal_usdt": preview["nominal_usdt"], "notional_usdt": preview["notional_usdt"],
@@ -2325,14 +2344,16 @@ def _lab_open(sig: dict[str, Any], price: Optional[float]) -> dict[str, Any]:
 
 
 def _strategy_scan_limit() -> int:
-    """v2.0.0-p17：实验室每轮扫描币数。默认 49，覆盖当前全部流动性币池
-    （与 v2 评分表同口径，都是 get_liquid_universe() 按成交额降序），
-    这样评分表上“可开”的币实验室也能看到。环境变量 STRATEGY_SCAN_SYMBOLS
-    可覆盖；非法值回退到默认 49。"""
+    """实验室每轮扫描币数（按成交额降序取前 N 个）。p17 默认 49；p18 起流动性门槛按模式分档
+    （模拟盘 500 万），币池变大，默认放宽到 120，仍是每小时一轮、K 线有 45 秒缓存。
+    环境变量 STRATEGY_SCAN_SYMBOLS 可覆盖；非法值回退到默认 120。"""
     try:
-        return max(1, int(os.environ.get("STRATEGY_SCAN_SYMBOLS", "49")))
+        return max(1, int(os.environ.get("STRATEGY_SCAN_SYMBOLS", "120")))
     except ValueError:
-        return 49
+        return 120
+
+
+market_router.MODE_PROVIDER = lambda: _TRADE_MODE  # p18：流动性门槛按交易模式分档（见 market_router.liquidity_min）
 
 
 def _lab_scan_once(bar: int) -> dict[str, Any]:
@@ -2340,6 +2361,7 @@ def _lab_scan_once(bar: int) -> dict[str, Any]:
     blocked = _entries_blocked()
     if blocked:
         out["skipped"] = blocked
+        out["transient"] = not _ENTRIES_HALTED  # 手动停开仓不重试；数据库/行情异常可能很快恢复，值得重试
         return out
     if not risk_engine.enabled():
         out["skipped"] = "RISK_V2 已关闭，策略竞争不开仓"
@@ -2362,14 +2384,50 @@ def _lab_scan_once(bar: int) -> dict[str, Any]:
             continue
         out["symbols"] += 1
         for sig in strategies.evaluate(h1, h4, active):
-            found.append({**sig, "symbol": sym, "bar": h1[-1]["time"]})
+            found.append({**sig, "symbol": sym, "bar": h1[-1]["time"], "liq": u.get("notional_24h_usdt")})
     out["signals"] = len(found)
+    # 行情大面积取不到时这一轮等于白扫，标成可重试（避免整整一小时没机会）
+    out["transient"] = bool(universe) and len(out["rejected"]) > len(universe) * 0.3
     counts = {n: len(v) for n, v in _strategy_trades().items()}
     for sig in strategy_lab.priority(counts, found):
         res = _lab_open(sig, _f((tickers.get(sig["symbol"]) or {}).get("last")))
         item = {"strategy": sig["strategy"], "symbol": sig["symbol"], "side": sig["side"], "reason": res.get("reason")}
         (out["opened"] if res["opened"] else out["rejected"]).append(item)
     return out
+
+
+LAB_RETRY_EVERY, LAB_RETRY_MAX, LAB_RETRY_WINDOW = 120, 5, 900  # 秒：间隔 / 最多几次 / 整点后多久内还算有效
+
+
+def _lab_should_scan(now: float) -> bool:
+    """每根 1h K 线收盘后 90 秒扫一次（保证拿到的都是已收盘数据）。p18：这一轮因数据库/行情异常
+    被跳过（或行情大面积取不到）时，在整点后 15 分钟内每 2 分钟重试，最多 5 次，不再白等一小时。"""
+    bar = int(now // 3600)
+    into = now - bar * 3600
+    if into < 90:
+        return False
+    if _LAB["last_bar"] != bar:
+        return True
+    return bool(_LAB.get("needs_retry")) and _LAB.get("retries", 0) < LAB_RETRY_MAX \
+        and into <= LAB_RETRY_WINDOW and now - _LAB.get("last_try", 0.0) >= LAB_RETRY_EVERY
+
+
+def _log_lab_scan(res: dict[str, Any]) -> None:
+    """每轮扫描留一条摘要（paper_events.LAB_SCAN），开单漏斗按它统计；写失败不影响扫描。"""
+    try:
+        reasons: dict[str, int] = {}
+        for r in res.get("rejected", []):
+            key = str(r.get("reason") or "")[:60]
+            reasons[key] = reasons.get(key, 0) + 1
+        _paper_init()
+        with _paper_connect() as conn:
+            _paper_event(conn, None, "LAB_SCAN", {
+                "bar": res.get("bar"), "symbols": res.get("symbols", 0), "signals": res.get("signals", 0),
+                "opened": len(res.get("opened", [])), "skipped": res.get("skipped"),
+                "rejected_reasons": reasons})
+            conn.commit()
+    except Exception:
+        pass
 
 
 def _lab_loop() -> None:
@@ -2379,17 +2437,21 @@ def _lab_loop() -> None:
         try:
             now = time.time()
             bar = int(now // 3600)
-            # 每根 1h K 线收盘后 90 秒扫一次，保证拿到的都是已收盘数据
-            if _env_bool("STRATEGY_LAB", True) and now - bar * 3600 >= 90 and _LAB["last_bar"] != bar:
+            if _env_bool("STRATEGY_LAB", True) and _lab_should_scan(now):
+                retry = _LAB["last_bar"] == bar
+                _LAB.update(retries=(_LAB.get("retries", 0) + 1) if retry else 0, last_try=now)
                 _LAB["last_bar"] = bar  # 先标记，避免行情持续异常时每 30 秒重试
                 res = _lab_scan_once(bar)
+                _LAB["needs_retry"] = bool(res.get("transient"))
                 _LAB.update(last_result=res, last_scan=_now_iso(), last_error=None)
+                _log_lab_scan(res)
             if now - last_pause >= 300:
                 last_pause = now
                 for c in _strategy_autopause():
                     _LAB["last_result"] = {**(_LAB["last_result"] or {}), "paused": c}
         except Exception as exc:
             _LAB["last_error"] = f"{type(exc).__name__}: {exc}"
+            _LAB["needs_retry"] = True  # 扫描本身抛异常也算可重试
         time.sleep(30)
 
 
@@ -2399,6 +2461,32 @@ def _start_strategy_lab() -> None:
     _load_trade_mode()
     if not _LAB["running"]:
         threading.Thread(target=_lab_loop, name="strategy-lab", daemon=True).start()
+
+
+@app.get("/funnel")
+def funnel_status(hours: float = 6.0) -> dict[str, Any]:
+    """p18：开单漏斗（只读）。最近 N 小时工作台信号和实验室扫描各被哪一道关卡挡掉多少。"""
+    try:
+        hours = min(72.0, max(1.0, float(hours)))
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        _paper_init()
+        with _paper_connect() as conn:
+            ev = conn.execute("""SELECT event, detail_json FROM paper_events WHERE created_at >= ? AND event IN
+                ('SIGNAL_VALIDATION_REJECTED','SIGNAL_GATE_REJECTED','RISK_REJECTED','LAB_SCAN')
+                ORDER BY id DESC LIMIT 3000""", (since,)).fetchall()
+            st = conn.execute("SELECT status, COUNT(*) AS n FROM paper_signals WHERE created_at >= ? GROUP BY status",
+                              (since,)).fetchall()
+        events = []
+        for r in ev:
+            try:
+                events.append({"event": r["event"], "detail": json.loads(r["detail_json"] or "{}")})
+            except (ValueError, TypeError):
+                continue
+        out = funnel.build(hours, events, {r["status"]: int(r["n"]) for r in st},
+                           {"current_min": market_router.liquidity_min(), "live_min": market_router.liquidity_live_min()})
+        return {"ok": True, "trade_mode": _TRADE_MODE, "lab_last_scan": _LAB.get("last_scan"), **out}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @app.get("/strategies")
@@ -3074,6 +3162,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
                    if now - v >= WEBHOOK_DEDUP_SECONDS]:
         _WEBHOOK_SEEN_IDS.pop(old_id, None)
     if not check.get("ok"):
+        _log_validation_reject(signal_id, symbol, str(payload.get("direction") or "").upper(), check.get("reason"))
         return {"accepted": False, "status_code": 200, "symbol": symbol,
                 "signal_id": signal_id, "direction": str(payload.get("direction") or "").upper(),
                 "reason": check.get("reason"),
@@ -3103,6 +3192,7 @@ def webhook_signal(request: Request, payload: dict = Body(...)) -> dict[str, Any
             "fee_estimate_usdt": (fee_estimate or {}).get("round_trip_fee_estimate_usdt"),
             "fee_estimate": fee_estimate,
             "btc_cooperates": trend.get("btc_cooperates"),
+            "liq_24h": ((v2_gate or {}).get("liquidity") or {}).get("notional_24h_usdt"),
             "signal_score": ((v2_gate or {}).get("score") or {}).get("score"),
             "score_components": ((v2_gate or {}).get("score") or {}).get("components"),
             "score_indicators": ((v2_gate or {}).get("score") or {}).get("indicators"),

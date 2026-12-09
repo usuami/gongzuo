@@ -44,20 +44,20 @@ def _candles(n=100):
 
 class TestScanLimit(unittest.TestCase):
     def test_version_is_p17(self):
-        self.assertEqual(main.VERSION, "2.0.0-p17")
-        self.assertEqual(main.health()["version"], "2.0.0-p17")
+        self.assertEqual(main.VERSION, "2.0.0-p18")
+        self.assertEqual(main.health()["version"], "2.0.0-p18")
 
-    def test_default_is_49(self):
+    def test_default_is_120(self):  # p18：币池随流动性分档变大，默认 49 → 120
         with _no_scan_env():
-            self.assertEqual(main._strategy_scan_limit(), 49)
+            self.assertEqual(main._strategy_scan_limit(), 120)
 
     def test_env_override(self):
         with mock.patch.dict(os.environ, {"STRATEGY_SCAN_SYMBOLS": "30"}):
             self.assertEqual(main._strategy_scan_limit(), 30)
 
-    def test_invalid_falls_back_to_49(self):
+    def test_invalid_falls_back_to_default(self):
         with mock.patch.dict(os.environ, {"STRATEGY_SCAN_SYMBOLS": "abc"}):
-            self.assertEqual(main._strategy_scan_limit(), 49)
+            self.assertEqual(main._strategy_scan_limit(), 120)
 
     def test_zero_clamps_to_1(self):
         with mock.patch.dict(os.environ, {"STRATEGY_SCAN_SYMBOLS": "0"}):
@@ -95,10 +95,10 @@ class TestLabScanCoverage(unittest.TestCase):
                 p.stop()
         return out
 
-    def test_default_covers_49_of_60(self):
+    def test_default_covers_whole_pool_of_60(self):
         out = self._run_lab(60)
         self.assertIsNone(out["skipped"])
-        self.assertEqual(out["symbols"], 49)
+        self.assertEqual(out["symbols"], 60)
         self.assertEqual(out["signals"], 0)
         self.assertEqual(out["opened"], [])
 

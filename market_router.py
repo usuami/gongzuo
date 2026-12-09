@@ -103,9 +103,31 @@ def liquidity_of(symbol: str):
         return None
 
 
+MODE_PROVIDER = None  # main.py 注册：返回当前交易模式 paper / demo / live（没注册时按旧口径）
+
+
+def liquidity_live_min() -> float:
+    """实盘档的 24h 成交额门槛（LIQ_MIN_24H_USDT_LIVE，默认 2000 万）。晋级统计也用它划“实盘宇宙”。"""
+    return _env_f("LIQ_MIN_24H_USDT_LIVE", 20_000_000)
+
+
+def liquidity_min() -> float:
+    """24h 成交额门槛，按交易模式分档（v2.0.0-p18）：
+    live → LIQ_MIN_24H_USDT_LIVE（默认 2000 万，不受放宽影响）；
+    paper / demo → LIQ_MIN_24H_USDT（默认 500 万），让模拟环境多攒样本；
+    没注册模式（单测 / 旧调用）→ LIQ_MIN_24H_USDT（默认 2000 万，和以前一样）。
+    买卖价差门槛 LIQ_MAX_SPREAD_BPS 各档一致，小币价差大会被它挡掉。"""
+    mode = MODE_PROVIDER() if MODE_PROVIDER else None
+    if mode is None:
+        return _env_f("LIQ_MIN_24H_USDT", 20_000_000)
+    if mode == "live":
+        return liquidity_live_min()
+    return _env_f("LIQ_MIN_24H_USDT", 5_000_000)
+
+
 def liquidity_ok(symbol: str):
-    """(是否合格, 原因, 指标)。门槛：LIQ_MIN_24H_USDT(默认 2000 万)、LIQ_MAX_SPREAD_BPS(默认 8)。"""
-    min_n, max_sp = _env_f("LIQ_MIN_24H_USDT", 20_000_000), _env_f("LIQ_MAX_SPREAD_BPS", 8)
+    """(是否合格, 原因, 指标)。门槛：liquidity_min()（按交易模式分档）、LIQ_MAX_SPREAD_BPS(默认 8)。"""
+    min_n, max_sp = liquidity_min(), _env_f("LIQ_MAX_SPREAD_BPS", 8)
     liq = liquidity_of(symbol)
     if not liq:
         return False, "无 OKX 行情，无法判断流动性", None

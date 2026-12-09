@@ -313,8 +313,8 @@ class HealthAndVersionTests(_TempDB):
 
     def test_version_is_p15(self):
         self._ctx()
-        self.assertEqual(main.VERSION, "2.0.0-p17")
-        self.assertEqual(main.health()["version"], "2.0.0-p17")
+        self.assertEqual(main.VERSION, "2.0.0-p18")
+        self.assertEqual(main.health()["version"], "2.0.0-p18")
 
 
 if __name__ == "__main__":

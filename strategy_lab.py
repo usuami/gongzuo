@@ -43,14 +43,44 @@ def pause_rules() -> dict[str, float]:
             "window_pf": _env("PAUSE_WINDOW_PF", 0.8), "max_drawdown_pct": _env("PAUSE_MAX_DD_PCT", 12.0)}
 
 
-def adjusted_net(t: dict[str, Any], slippage_per_side: float) -> float:
-    """已扣手续费的净盈亏，再扣估计滑点（模拟成交价本身不含滑点）。"""
-    return float(t["net"]) - 2 * slippage_per_side * float(t.get("notional") or 0)
+def thin_multiplier(liq: Any, live_min: Optional[float]) -> float:
+    """薄币滑点倍数（p18）：24h 成交额低于实盘档门槛时，滑点按 实盘门槛/成交额 放大，最多 4 倍。
+    未知成交额（升级前的旧单）按 1 倍，不惩罚。"""
+    try:
+        liq = float(liq)
+    except (TypeError, ValueError):
+        return 1.0
+    if not live_min or liq <= 0 or liq >= live_min:
+        return 1.0
+    return min(4.0, live_min / liq)
 
 
-def stats(trades: list[dict[str, Any]], capital: float, slippage_per_side: float = 0.0) -> dict[str, Any]:
+def liquid_only(trades: list[dict[str, Any]], live_min: Optional[float]) -> list[dict[str, Any]]:
+    """只留“实盘会交易的流动性档”以内的交易（成交额未知的旧单保留）。晋级证据只能来自这部分：
+    模拟环境放宽流动性是为了多攒样本，但在薄币上赚的钱，不能当成“实盘也能赚”的证据。"""
+    if not live_min:
+        return list(trades)
+    out = []
+    for t in trades:
+        try:
+            liq = float(t["liq_24h"]) if t.get("liq_24h") is not None else None
+        except (TypeError, ValueError):
+            liq = None
+        if liq is None or liq >= live_min:
+            out.append(t)
+    return out
+
+
+def adjusted_net(t: dict[str, Any], slippage_per_side: float, live_min: Optional[float] = None) -> float:
+    """已扣手续费的净盈亏，再扣估计滑点（模拟成交价本身不含滑点；薄币按 thin_multiplier 放大）。"""
+    slip = slippage_per_side * thin_multiplier(t.get("liq_24h"), live_min)
+    return float(t["net"]) - 2 * slip * float(t.get("notional") or 0)
+
+
+def stats(trades: list[dict[str, Any]], capital: float, slippage_per_side: float = 0.0,
+          live_min: Optional[float] = None) -> dict[str, Any]:
     rows = sorted(trades, key=lambda t: str(t.get("closed_at") or ""))
-    nets = [adjusted_net(t, slippage_per_side) for t in rows]
+    nets = [adjusted_net(t, slippage_per_side, live_min) for t in rows]
     n = len(rows)
     win, loss = sum(x for x in nets if x > 0), -sum(x for x in nets if x < 0)
     eq = peak = capital
@@ -75,17 +105,18 @@ def stats(trades: list[dict[str, Any]], capital: float, slippage_per_side: float
             "loss_streak": streak}
 
 
-def pause_reason(trades: list[dict[str, Any]], capital: float, slippage_per_side: float = 0.0) -> Optional[str]:
+def pause_reason(trades: list[dict[str, Any]], capital: float, slippage_per_side: float = 0.0,
+                 live_min: Optional[float] = None) -> Optional[str]:
     """自动淘汰：连续亏损、最近一段表现明显差、或回撤超限。样本太少不判。"""
     r = pause_rules()
-    s = stats(trades, capital, slippage_per_side)
+    s = stats(trades, capital, slippage_per_side, live_min)
     if s["loss_streak"] >= r["loss_streak"]:
         return f"连续亏损 {s['loss_streak']} 笔（线 {r['loss_streak']:g}）"
     if s["max_drawdown_pct"] > r["max_drawdown_pct"]:
         return f"回撤 {s['max_drawdown_pct']}% 超过 {r['max_drawdown_pct']:g}%"
     w = int(r["window"])
     if s["trades"] >= w:
-        rs = stats(sorted(trades, key=lambda t: str(t.get("closed_at") or ""))[-w:], capital, slippage_per_side)
+        rs = stats(sorted(trades, key=lambda t: str(t.get("closed_at") or ""))[-w:], capital, slippage_per_side, live_min)
         if rs["profit_factor"] < r["window_pf"]:
             return f"最近 {w} 笔 Profit Factor {rs['profit_factor']} 低于 {r['window_pf']:g}"
     return None

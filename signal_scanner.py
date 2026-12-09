@@ -87,7 +87,7 @@ def scan(force: bool = False, max_symbols: Optional[int] = None) -> dict[str, An
         out.update({
             "ok": True, "generated_at": time.time(), "btc": btc,
             "universe_size": len(universe), "scanned": len(symbols),
-            "liquidity_rules": {"min_24h_usdt": market_router._env_f("LIQ_MIN_24H_USDT", 20_000_000),
+            "liquidity_rules": {"min_24h_usdt": market_router.liquidity_min(),
                                 "max_spread_bps": market_router._env_f("LIQ_MAX_SPREAD_BPS", 8)},
             "no_direction": sum(1 for r in results if r.get("ok") and not r.get("direction")),
             "failed": [{"symbol": r["symbol"], "reason": r.get("reason")} for r in results if not r.get("ok")],

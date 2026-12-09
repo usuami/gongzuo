@@ -60,6 +60,8 @@ def trade_record(pos: dict[str, Any], preview: dict[str, Any], signal: dict[str,
             "params": preview.get("params"), "closed_at": pos.get("closed_at"),
             # 阶段 5：策略归属（升级前或工作台推送的信号没有该字段，归为 workbench）和名义价值（估滑点用）
             "strategy": signal.get("strategy") or "workbench",
+            # p18：开仓时该币的 24h 成交额（没有就是 None）。晋级只认实盘流动性档以内的交易，薄币扣更多滑点
+            "liq_24h": signal.get("liq_24h"),
             "notional": entry * float(pos.get("quantity") or 0)}
 
 

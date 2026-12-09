@@ -291,8 +291,8 @@ class DashboardTests(_TempDB):
         self.assertNotIn("length} / 5", html)
 
     def test_version_is_p16(self):
-        self.assertEqual(main.VERSION, "2.0.0-p17")
-        self.assertEqual(main.health()["version"], "2.0.0-p17")
+        self.assertEqual(main.VERSION, "2.0.0-p18")
+        self.assertEqual(main.health()["version"], "2.0.0-p18")
 
 
 if __name__ == "__main__":
