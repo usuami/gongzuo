@@ -1,4 +1,4 @@
-"""v2.0.0-p31: light pink minimal theme (michill-style), data unchanged."""
+"""v2.0.0-p32: light pink minimal theme (michill-style), data unchanged."""
 import os, unittest
 DASH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard.html")
 class TestP28(unittest.TestCase):

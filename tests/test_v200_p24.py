@@ -1,4 +1,4 @@
-"""v2.0.0-p31: dashboard tabbed layout, positions first (UI only)."""
+"""v2.0.0-p32: dashboard tabbed layout, positions first (UI only)."""
 import os, re, unittest
 
 DASH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard.html")
