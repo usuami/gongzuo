@@ -44,8 +44,8 @@ class DemoGateParityTests(unittest.TestCase):
                                         env={"LIVE_REQUIRE_APPROVED": "false"}))
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p23")
-        self.assertEqual(main.health()["version"], "2.0.0-p23")
+        self.assertEqual(main.VERSION, "2.0.0-p24")
+        self.assertEqual(main.health()["version"], "2.0.0-p24")
 
 
 if __name__ == "__main__":

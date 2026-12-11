@@ -112,4 +112,55 @@ document.getElementById('btDiag').addEventListener('click',async()=>{const token
 async function loadScreener(){const el=$('scrOut');try{const d=await fetch('/screener/report').then(r=>r.json());let h=d.running?btRow('运行中',d.progress||''):'';if(d.error)h+=btRow('出错',d.error);if(!d.frozen_ok)h+=btRow('警告','规则与冻结值不一致，已禁止运行');const r=d.report;if(r){h+=btRow('生成时间 / 币数 / 往返成本',`${new Date(r.generated_at).toLocaleString()} · ${r.symbols.length} 个 · ${r.cost_round_trip_pct}%`);h+=r.candidates.map(c=>{const p=c.primary,ok=c.status==='通过';return `<div class="sub"><b>${esc(c.label)}</b> · ${ok?'✓ 通过':esc(c.status)}</div>`+btRow('笔数 / 独立时间块',`${p.n||0} / ${p.blocks||0}`)+btRow('平均毛收益 / 扣成本后',`${p.mean_gross_pct??'--'}% / ${p.mean_net_pct??'--'}%`)+btRow('t 值（聚类 / 不聚类）',`${p.t_net??'--'} / ${p.t_net_naive??'--'}`)+`<div class="sub">${c.checks.filter(x=>!x.ok).map(x=>'✗ '+esc(x.name)+'（'+esc(x.detail)+'）').join('；')||'全部满足'}</div>`}).join('');h+=`<div class="sub"><b>${esc(r.verdict.text)}</b></div>`;h+=r.limitations.map(t=>`<div class="sub">· ${esc(t)}</div>`).join('')}else if(!d.running){h+='<div class="empty">还没有运行过。</div>'}if(d.history&&d.history.length>1)h+=btRow('已运行次数',`${d.history.length}（规则已冻结，重复跑同一段历史不产生新证据）`);el.innerHTML=h}catch(e){el.textContent='筛选器暂不可用'}}
 $('scrBt').addEventListener('click',async()=>{const token=$('adminToken').value.trim();if(!token){toast('请先输入管理令牌');return}try{const r=await fetch('/screener/run',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':token},body:'{}'});const d=await r.json();toast(d.ok?(d.warning||'筛选器已开始'):(d.reason||'启动失败'));loadScreener()}catch(e){toast('启动失败')}});
 loadScreener();setInterval(loadScreener,15000);
-</script></body></html>
+</script>
+<style>
+/* p24: tabbed compact layout, positions first */
+.hero,.notice{display:none!important}
+.shell{padding-top:14px}
+.top{padding-bottom:12px}
+#tabPanels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+#tabPanels .panel.wide-tab{grid-column:1/-1}
+.nav{position:sticky;top:8px;z-index:8}
+@media(max-width:850px){
+ .shell{padding:12px 12px 84px}
+ #tabPanels{grid-template-columns:1fr;gap:10px}
+ .panel{padding:13px}
+ .metrics{gap:8px}.metric{padding:10px}
+ .nav{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));top:auto;margin:0;z-index:20;box-shadow:0 8px 28px #000a;justify-content:space-around}
+ .nav button{flex:1;padding:11px 4px;font-size:13px}
+ .brand small{display:none}
+}
+</style>
+<script>
+(function(){
+ const groups={
+  positions:{label:'持仓',heads:['交易模式（OKX）','模拟盘账本','实盘持仓','紧急控制']},
+  signals:{label:'信号',heads:['可入窗口','信号评分 v2','趋势雷达','确认 / 回踩','信号轨迹','开单漏斗（最近 6 小时）']},
+  risk:{label:'风控',heads:['组合风险（模拟盘）','风险区','数据源状态']},
+  research:{label:'研究',heads:['AI 复盘','历史回测','模拟盘复盘','移动止损阶梯','候选筛选器（规则已冻结）','策略竞争（模拟盘）']},
+  settings:{label:'设置',heads:['AI 可用资金']}
+ };
+ const panels=[...document.querySelectorAll('.panel')];
+ const byHead={};
+ panels.forEach(pn=>{const h=pn.querySelector('h3');if(h)byHead[h.textContent.trim()]=pn});
+ const grid=document.querySelector('.grid');
+ const box=document.createElement('div');box.id='tabPanels';
+ grid.replaceWith(box);
+ const metrics=document.querySelector('.metrics');
+ let current=sessionStorage.getItem('nqTab')||'positions';
+ if(!groups[current])current='positions';
+ const nav=document.getElementById('nav');
+ nav.innerHTML=Object.entries(groups).map(([k,g])=>`<button data-tab="${k}">${g.label}</button>`).join('');
+ function show(tab){
+  current=tab;sessionStorage.setItem('nqTab',tab);
+  nav.querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+  box.innerHTML='';
+  groups[tab].heads.forEach((h,i)=>{const pn=byHead[h];if(pn){pn.classList.toggle('wide-tab',tab==='positions'&&i>0);box.appendChild(pn)}});
+  if(metrics)metrics.style.display=(tab==='risk')?'':'none';
+  window.scrollTo({top:0});
+ }
+ nav.addEventListener('click',e=>{const t=e.target.dataset&&e.target.dataset.tab;if(t)show(t)});
+ show(current);
+})();
+</script>
+</body></html>
