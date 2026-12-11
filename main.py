@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p20，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p21，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p20"
+VERSION = "2.0.0-p21"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -2327,7 +2327,13 @@ def _entries_blocked() -> Optional[str]:
 
 
 def _live_promotion_problem(strategy: str) -> Optional[str]:
-    """实盘只接受人工批准过的候选策略。LIVE_REQUIRE_APPROVED=false 可关闭（不建议）。"""
+    """实盘只接受人工批准过的候选策略。LIVE_REQUIRE_APPROVED=false 可关闭（不建议）。
+
+    v2.0.0-p21（用户 2026-12-11 决定：模拟盘和纸面一样门槛）：demo 模式
+    是 OKX 模拟盘假钱，不查晋级批准，与纸面同门槛（webhook 的 v2 评分门
+    本来就与纸面共用同一套）。live 模式照旧只接受已批准候选。"""
+    if _TRADE_MODE == "demo":
+        return None
     if not _env_bool("LIVE_REQUIRE_APPROVED", True):
         return None
     try:
