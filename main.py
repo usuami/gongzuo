@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p21，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p22，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p21"
+VERSION = "2.0.0-p22"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -866,9 +866,9 @@ def _risk_state() -> dict[str, Any]:
 def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity: Optional[float],
                      score_result: Optional[dict[str, Any]]) -> dict[str, Any]:
     """阶段 2 模拟仓方案：ATR 价位 + 动态仓位 + 组合限制。调用方须持有 _PAPER_LOCK。
-    仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p20 起纸面
-    新单全部按 20x 目标杠杆定名义价值（用户 2026-12-11 决定，不再按评分分档），
-    名义另受可用保证金上限约束：20x × 可用保证金 / 1.05，保证金门保留且必然
+    仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p22 起纸面
+    新单按评分分档杠杆定名义价值（≥85→50x、75~85→30x、65~75→20x、<65→10x），
+    名义另受可用保证金上限约束：杠杆 × 可用保证金 / 1.05，保证金门保留且必然
     能过；开一单锁掉大部分可用保证金，后续单按剩余可用缩小，自然开得少。"""
     score_result = score_result or {}
     score = score_result.get("score")
@@ -892,7 +892,7 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
     max_notional = budget["max_notional"]
     free_margin = state.get("free_margin_usdt")
     if tl and free_margin is not None:
-        # v2.0.0-p20：名义上限 = 目标杠杆 × 可用保证金 / 1.05。保证金
+        # v2.0.0-p20/p22：名义上限 = 目标杠杆 × 可用保证金 / 1.05。保证金
         # （名义/杠杆）× 1.05 缓冲恰好 ≤ 可用，保证金门必然能过；权益
         # 低于本金时也不会像 p7 定仓那样被缓冲永久拦住。
         max_notional = min(max_notional, tl * max(free_margin, 0.0) / MARGIN_BUFFER)

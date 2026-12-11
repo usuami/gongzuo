@@ -95,16 +95,16 @@ class PaperFlowTests(unittest.TestCase):
             return dict(conn.execute("SELECT * FROM paper_positions").fetchone())
 
     def test_open_uses_atr_stop_and_loss_stays_within_budget(self):
-        # v2.0.0-p7：这个夹具的信号评分高（强上涨趋势），模拟盘按目标杠杆
-        # 20x 开仓，单笔风险不再是 4% 预算，而是 20x × 止损距离。断言仍
-        # 校验 ATR 止损价位、仓位风险与预览一致、杠杆确为 20x。
+        # v2.0.0-p22：这个夹具的信号评分高（强上涨趋势，≥85 分），纸面按
+        # 50x 档开仓，单笔风险不再是 4% 预算，而是 50x × 止损距离。断言
+        # 仍校验 ATR 止损价位、仓位风险与预览一致、杠杆确为 50x。
         res = main.webhook_signal(_Req(), self._payload("p2-1"))
         self.assertTrue(res["paper_trade_opened"], res)
         p = self._pos(); pv = json.loads(p["preview_json"])
         self.assertEqual(pv["risk_model"], "v2")
         self.assertAlmostEqual(p["entry"] - p["stop"], max(2 * pv["atr"], p["entry"] * 0.004))
         self.assertLessEqual(risk.position_risk(p), pv["risk_usdt"] + 1e-9)
-        self.assertEqual(pv["leverage"], 20)
+        self.assertEqual(pv["leverage"], 50)
         self.assertGreater(pv["risk_usdt"], 40.0)
 
     def test_tp1_then_trailing_stop(self):
@@ -142,15 +142,15 @@ class PaperFlowTests(unittest.TestCase):
     def test_portfolio_reject_is_logged(self):
         # v2.0.0-p7：模拟盘取消了组合风险上限，组合上限本身不再拒单。
         # v2.0.0-p14：取而代之的是逐仓保证金门（拒绝路径在 p14 测试覆盖）。
-        # v2.0.0-p20：纸面新单全部 20x 且名义按可用保证金放大
-        # （20x × 可用/1.05），保证金门必然能过——大额持仓锁 100U 后，
+        # v2.0.0-p22：纸面新单按评分分档杠杆且名义按可用保证金放大
+        # （杠杆 × 可用/1.05），保证金门必然能过——大额持仓锁 100U 后，
         # 新信号不再被保证金门拒绝，而是按剩余可用保证金定仓开出。
         # 实盘的组合限制未动（在 risk_budget unlimited=False 路径上另有测试）。
         main._paper_open_from_webhook({"signal_id": "big", "symbol": "BBBUSDT", "direction": "LONG"},
                                       {"entry": 100, "stop": 90, "tp1": 110, "tp2": 120, "quantity": 20})
         res = main.webhook_signal(_Req(), self._payload("p2-4"))
         self.assertTrue(res.get("paper_trade_opened"), res)
-        self.assertEqual(res["leverage"], 20)
+        self.assertEqual(res["leverage"], 50)
         with main._paper_connect() as conn:
             row = conn.execute(
                 "SELECT status, reason FROM paper_signals WHERE signal_id='p2-4'").fetchone()

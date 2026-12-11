@@ -285,7 +285,7 @@ class PaperSlimTests(unittest.TestCase):
                 self.assertIn(f, pos, f)
             self.assertEqual(set(pos["preview"].keys()), DASHBOARD_PREVIEW_KEYS)
             self.assertGreater(pos["preview"]["notional_usdt"], 0)
-            self.assertIn(pos["preview"]["leverage"], (10, 20))
+            self.assertIn(pos["preview"]["leverage"], (10, 20, 30, 50))  # p22 分档
         self.assertEqual(len(snap["closed_positions"]), 1)
         self.assertEqual(set(snap["closed_positions"][0]["preview"].keys()),
                          DASHBOARD_PREVIEW_KEYS)
@@ -387,8 +387,8 @@ class PaperSlimTests(unittest.TestCase):
         self.assertEqual(dashboard_ledger_values(slim), dashboard_ledger_values(full))
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p21")
-        self.assertEqual(main.health()["version"], "2.0.0-p21")
+        self.assertEqual(main.VERSION, "2.0.0-p22")
+        self.assertEqual(main.health()["version"], "2.0.0-p22")
 
 
 HEALTH_TOP_KEYS = {
@@ -416,7 +416,7 @@ class HealthCacheTests(unittest.TestCase):
         self.assertFalse(resp["cached"])
         self.assertEqual(resp["cache_age_seconds"], 0.0)
         self.assertEqual(set(resp.keys()), HEALTH_TOP_KEYS)
-        self.assertEqual(resp["version"], "2.0.0-p21")
+        self.assertEqual(resp["version"], "2.0.0-p22")
         self.assertTrue(resp["paper_db_connected"])
         self.assertEqual(db.call_count, 1)
 

@@ -25,9 +25,11 @@ def hostile_state() -> dict:
 
 class TargetLeverageTests(unittest.TestCase):
     def test_score_bands(self):
-        # v2.0.0-p20：用户决定纸面新单全部 20x，不再按评分分档
-        for score in (85, 80, 79, 70, 69, 60, None):
-            self.assertEqual(risk_engine.target_leverage(score), 20.0)
+        # v2.0.0-p22：按评分分档（激进档），取代 p20 固定 20x
+        for score, lev in ((100, 50.0), (85, 50.0), (84, 30.0), (75, 30.0),
+                           (74, 20.0), (70, 20.0), (65, 20.0), (64, 10.0),
+                           (60, 10.0), (None, 10.0)):
+            self.assertEqual(risk_engine.target_leverage(score), lev)
 
     def test_unlimited_budget_ignores_halts_and_caps(self):
         b = risk_engine.risk_budget(hostile_state(), "LONG", 85, 1.0, 0.04, 20, unlimited=True)
@@ -94,23 +96,24 @@ class RiskV2PreviewTests(unittest.TestCase):
             return main._risk_v2_preview("ETHUSDT", "LONG", 100.0, None,
                                          {"score": score, "indicators": {"atr": 0.5}})
 
-    def test_score_85_targets_20x(self):
+    def test_score_85_targets_50x(self):
+        # v2.0.0-p22：≥85 分 50x 档
         pv = self._preview(85)
         self.assertTrue(pv["ok"], pv)
-        self.assertEqual(pv["leverage"], 20)
+        self.assertEqual(pv["leverage"], 50)
 
-    def test_score_75_targets_20x(self):
-        # v2.0.0-p20：70~80 分也从 10x 提到 20x
+    def test_score_75_targets_30x(self):
+        # v2.0.0-p22：75~85 分 30x 档
         pv = self._preview(75)
         self.assertTrue(pv["ok"], pv)
-        self.assertEqual(pv["leverage"], 20)
+        self.assertEqual(pv["leverage"], 30)
 
-    def test_score_60_targets_20x(self):
-        # v2.0.0-p20：低于 70 分不再走风险预算，同样 20x 定仓
+    def test_score_60_targets_10x(self):
+        # v2.0.0-p22：<65 分 10x 档，名义 = 10 × 权益 10 = 100
         pv = self._preview(60)
         self.assertTrue(pv["ok"], pv)
-        self.assertEqual(pv["leverage"], 20)
-        self.assertAlmostEqual(pv["notional_usdt"], 200.0, delta=1.0)
+        self.assertEqual(pv["leverage"], 10)
+        self.assertAlmostEqual(pv["notional_usdt"], 100.0, delta=1.0)
 
 
 class PaperOpenTests(unittest.TestCase):
@@ -198,8 +201,8 @@ class BacktestPaperTests(unittest.TestCase):
         self.assertEqual(res["rejected_risk"], 0, res)
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p21")
-        self.assertEqual(main.health()["version"], "2.0.0-p21")
+        self.assertEqual(main.VERSION, "2.0.0-p22")
+        self.assertEqual(main.health()["version"], "2.0.0-p22")
 
 
 if __name__ == "__main__":
