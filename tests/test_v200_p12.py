@@ -56,8 +56,8 @@ class DemoKeyTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_is_p15(self):
-        self.assertEqual(main.VERSION, "2.0.0-p29")
-        self.assertEqual(main.health()["version"], "2.0.0-p29")
+        self.assertEqual(main.VERSION, "2.0.0-p30")
+        self.assertEqual(main.health()["version"], "2.0.0-p30")
 
     def test_demo_mode_with_demo_keys_uses_demo(self):
         main._set_trade_mode("demo")
