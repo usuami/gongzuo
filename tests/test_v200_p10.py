@@ -189,8 +189,8 @@ class BacktestLadderTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p30")
-        self.assertEqual(main.app.version, "2.0.0-p30")
+        self.assertEqual(main.VERSION, "2.0.0-p31")
+        self.assertEqual(main.app.version, "2.0.0-p31")
 
 
 del P9  # 只借用夹具，不让 unittest 把 p9 的用例再跑一遍
