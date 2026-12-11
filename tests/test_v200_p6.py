@@ -46,9 +46,9 @@ class TriggerBalanceTests(unittest.TestCase):
                                 f"{label} {name} 触发 {count}/{bars} 根，过于频繁：{fired}")
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p25")
-        self.assertEqual(main.app.version, "2.0.0-p25")
-        self.assertEqual(main.health()["version"], "2.0.0-p25")
+        self.assertEqual(main.VERSION, "2.0.0-p26")
+        self.assertEqual(main.app.version, "2.0.0-p26")
+        self.assertEqual(main.health()["version"], "2.0.0-p26")
 
 
 if __name__ == "__main__":

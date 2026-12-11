@@ -41,7 +41,7 @@ class TierTests(unittest.TestCase):
         pv = self._preview(90)
         self.assertTrue(pv["ok"], pv)
         self.assertEqual(pv["leverage"], 50)
-        # v2.0.0-p25：止损距离 1% 时单笔止损上限（权益 30%）先于
+        # v2.0.0-p26：止损距离 1% 时单笔止损上限（权益 30%）先于
         # 可用保证金上限生效，名义约 0.3×5.13/(1%+成本) ≈ 144U，
         # 小于 p22 的 50×5/1.05 ≈ 238U；档位杠杆本身不变。
         self.assertTrue(pv["capped_by_stop_risk"])
@@ -58,8 +58,8 @@ class TierTests(unittest.TestCase):
         self.assertAlmostEqual(pv["notional_usdt"], 20 * 5.0 / 1.05, delta=1.0)
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p25")
-        self.assertEqual(main.health()["version"], "2.0.0-p25")
+        self.assertEqual(main.VERSION, "2.0.0-p26")
+        self.assertEqual(main.health()["version"], "2.0.0-p26")
 
 
 if __name__ == "__main__":

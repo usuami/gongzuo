@@ -151,11 +151,17 @@ loadScreener();setInterval(loadScreener,15000);
  if(!groups[current])current='positions';
  const nav=document.getElementById('nav');
  nav.innerHTML=Object.entries(groups).map(([k,g])=>`<button data-tab="${k}">${g.label}</button>`).join('');
+ // Keep every panel in the DOM (hidden ones display:none) so the data
+ // loaders can still write into them; detaching breaks getElementById.
+ Object.values(groups).forEach(g=>g.heads.forEach(h=>{const pn=byHead[h];if(pn)box.appendChild(pn)}));
  function show(tab){
   current=tab;sessionStorage.setItem('nqTab',tab);
   nav.querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
-  box.innerHTML='';
-  groups[tab].heads.forEach((h,i)=>{const pn=byHead[h];if(pn){pn.classList.toggle('wide-tab',tab==='positions'&&i>0);box.appendChild(pn)}});
+  const visible=new Set(groups[tab].heads);
+  Object.entries(byHead).forEach(([h,pn])=>{
+   pn.style.display=visible.has(h)?'':'none';
+   pn.classList.toggle('wide-tab',tab==='positions'&&groups.positions.heads.indexOf(h)>0);
+  });
   if(metrics)metrics.style.display=(tab==='risk')?'':'none';
   window.scrollTo({top:0});
  }

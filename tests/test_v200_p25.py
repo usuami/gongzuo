@@ -1,4 +1,4 @@
-"""v2.0.0-p25: nav on top + ai_capital persisted in DB."""
+"""v2.0.0-p26: nav on top + ai_capital persisted in DB."""
 import os, unittest
 import main
 
