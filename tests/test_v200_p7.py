@@ -25,12 +25,9 @@ def hostile_state() -> dict:
 
 class TargetLeverageTests(unittest.TestCase):
     def test_score_bands(self):
-        self.assertEqual(risk_engine.target_leverage(85), 20.0)
-        self.assertEqual(risk_engine.target_leverage(80), 20.0)
-        self.assertEqual(risk_engine.target_leverage(79), 10.0)
-        self.assertEqual(risk_engine.target_leverage(70), 10.0)
-        self.assertIsNone(risk_engine.target_leverage(69))
-        self.assertIsNone(risk_engine.target_leverage(None))
+        # v2.0.0-p20：用户决定纸面新单全部 20x，不再按评分分档
+        for score in (85, 80, 79, 70, 69, 60, None):
+            self.assertEqual(risk_engine.target_leverage(score), 20.0)
 
     def test_unlimited_budget_ignores_halts_and_caps(self):
         b = risk_engine.risk_budget(hostile_state(), "LONG", 85, 1.0, 0.04, 20, unlimited=True)
@@ -102,16 +99,18 @@ class RiskV2PreviewTests(unittest.TestCase):
         self.assertTrue(pv["ok"], pv)
         self.assertEqual(pv["leverage"], 20)
 
-    def test_score_75_targets_10x(self):
+    def test_score_75_targets_20x(self):
+        # v2.0.0-p20：70~80 分也从 10x 提到 20x
         pv = self._preview(75)
         self.assertTrue(pv["ok"], pv)
-        self.assertEqual(pv["leverage"], 10)
+        self.assertEqual(pv["leverage"], 20)
 
-    def test_score_60_stays_risk_based(self):
+    def test_score_60_targets_20x(self):
+        # v2.0.0-p20：低于 70 分不再走风险预算，同样 20x 定仓
         pv = self._preview(60)
         self.assertTrue(pv["ok"], pv)
-        self.assertLess(pv["leverage"], 20)
-        self.assertLessEqual(pv["risk_usdt"], 0.4 + 1e-9)
+        self.assertEqual(pv["leverage"], 20)
+        self.assertAlmostEqual(pv["notional_usdt"], 200.0, delta=1.0)
 
 
 class PaperOpenTests(unittest.TestCase):
@@ -199,8 +198,8 @@ class BacktestPaperTests(unittest.TestCase):
         self.assertEqual(res["rejected_risk"], 0, res)
 
     def test_version_is_2_0_0_p8(self):
-        self.assertEqual(main.VERSION, "2.0.0-p19")
-        self.assertEqual(main.health()["version"], "2.0.0-p19")
+        self.assertEqual(main.VERSION, "2.0.0-p20")
+        self.assertEqual(main.health()["version"], "2.0.0-p20")
 
 
 if __name__ == "__main__":

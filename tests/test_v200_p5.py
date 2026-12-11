@@ -532,7 +532,7 @@ class LiveSafetyTests(_Base):
 
     def test_health_and_version(self):
         h = main.health()
-        self.assertEqual(h["version"], "2.0.0-p19")
+        self.assertEqual(h["version"], "2.0.0-p20")
         self.assertEqual(h["strategy_lab"]["name"], "v2.0-phase5")
         self.assertFalse(h["entries_halted"])
         self.assertEqual(main.app.version, main.VERSION)

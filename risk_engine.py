@@ -87,16 +87,16 @@ def tp2_multiple(score: Optional[float]) -> float:
 
 
 def target_leverage(score: Optional[float]) -> Optional[float]:
-    """v2.0.0-p7 模拟盘杠杆目标：看准了直接上杠杆，不按风险预算反推。
+    """v2.0.0-p20 模拟盘杠杆目标：纸面新单全部 20x，不再按评分分档。
 
-    评分 ≥80 → 目标 20x；70~80 → 目标 10x；低于 70 或无评分 → None，
-    走原来的风险预算 sizing（杠杆只是算出来的倍数）。只用于模拟盘；
-    实盘仍按风险预算算仓、杠杆上限 20x。注意：目标杠杆下的单笔风险 =
-    目标杠杆 × 止损距离（例如 20x 配 1% 止损，一笔亏掉本金的 20%）。
+    用户 2026-12-11 决定：爱用杠杆一点，可以开单少，但一单要吃得多。
+    p7 的分档（≥80→20x、70~80→10x、<70 走风险预算）就此废弃，评分
+    参数保留只为兼容调用方。只用于模拟盘；实盘仍按风险预算算仓、杠杆
+    上限 20x。单笔风险 = 20 × 止损距离（3% 止损一笔亏本金 60%），
+    强平距离约 4.5%，止损宽于此的信号先强平、亏光锁定保证金。名义
+    价值另受可用保证金上限约束（main._risk_v2_preview），保证金门保留。
     """
-    if score is None or score < 70:
-        return None
-    return 20.0 if score >= 80 else 10.0
+    return 20.0
 
 
 def atr_levels(direction: str, entry: float, atr: Optional[float],

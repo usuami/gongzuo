@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p19，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p20，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p19"
+VERSION = "2.0.0-p20"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -866,9 +866,10 @@ def _risk_state() -> dict[str, Any]:
 def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity: Optional[float],
                      score_result: Optional[dict[str, Any]]) -> dict[str, Any]:
     """阶段 2 模拟仓方案：ATR 价位 + 动态仓位 + 组合限制。调用方须持有 _PAPER_LOCK。
-    仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p7 起模拟盘
-    不设仓位/杠杆上限：risk_budget 用 unlimited=True，高分信号按目标杠杆
-    （≥80 分 20x、70~80 分 10x）直接定名义价值，低于 70 分走风险预算 sizing。"""
+    仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p20 起纸面
+    新单全部按 20x 目标杠杆定名义价值（用户 2026-12-11 决定，不再按评分分档），
+    名义另受可用保证金上限约束：20x × 可用保证金 / 1.05，保证金门保留且必然
+    能过；开一单锁掉大部分可用保证金，后续单按剩余可用缩小，自然开得少。"""
     score_result = score_result or {}
     score = score_result.get("score")
     atr = (score_result.get("indicators") or {}).get("atr")
@@ -887,12 +888,20 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
                                      RISK_PER_TRADE, MAX_LEVERAGE, unlimited=True)
     if not budget["ok"]:
         return budget
+    tl = risk_engine.target_leverage(score)
+    max_notional = budget["max_notional"]
+    free_margin = state.get("free_margin_usdt")
+    if tl and free_margin is not None:
+        # v2.0.0-p20：名义上限 = 目标杠杆 × 可用保证金 / 1.05。保证金
+        # （名义/杠杆）× 1.05 缓冲恰好 ≤ 可用，保证金门必然能过；权益
+        # 低于本金时也不会像 p7 定仓那样被缓冲永久拦住。
+        max_notional = min(max_notional, tl * max(free_margin, 0.0) / MARGIN_BUFFER)
     preview = _build_order_preview(
         {"symbol": symbol, "side": direction, "entry": entry, "stop": levels["stop"],
          "tp1": levels["tp1"], "tp2": levels["tp2"], "equity_usdt": budget["equity"]},
         risk_usdt=budget["risk_usdt"], cost_rate=risk_engine.cost_rate(),
-        max_notional=budget["max_notional"],
-        target_leverage=risk_engine.target_leverage(score), enforce_leverage_cap=False)
+        max_notional=max_notional,
+        target_leverage=tl, enforce_leverage_cap=False)
     if preview.get("ok"):
         preview.update(risk_model="v2", atr=atr, initial_stop=levels["stop"], best_price=entry,
                        r_distance=levels["stop_distance"],
@@ -1106,7 +1115,10 @@ def _build_order_preview(payload: dict[str, Any], *, risk_usdt: Optional[float] 
             "nominal_usdt":round(nominal,4),"quantity":qty,"base_quantity":qty,"contracts":contracts,
             "contract_value":ctval,"contract_value_currency":rules["ctValCcy"],"lot_size":lot,"min_contracts":minsz,
             "notional_usdt":round(notional,4),"tp1_quantity":tp1_contracts*ctval,
-            "tp2_quantity":round(qty-tp1_contracts*ctval,12),"leverage":max(1,math.ceil(leverage_needed)),
+            "tp2_quantity":round(qty-tp1_contracts*ctval,12),
+            # v2.0.0-p20：目标杠杆定仓时 preview 杠杆记目标杠杆本身（名义可能
+            # 被可用保证金上限压到杠杆×权益以下），保证金=名义/杠杆与强平价一致
+            "leverage":target_leverage if target_leverage is not None else max(1,math.ceil(leverage_needed)),
             "order_type":"PAPER_MARKET","stop_type":"PAPER_STOP","tp_type":"PAPER_TAKE_PROFIT"}
 
 

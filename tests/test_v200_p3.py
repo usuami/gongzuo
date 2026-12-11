@@ -47,7 +47,8 @@ class BacktestTests(unittest.TestCase):
     def test_stop_loss_costs_stay_near_budget(self):
         # v2.0.0-p7：one() 默认评分 85，模拟盘按目标杠杆 20x 开仓；止损
         # 距离 2%，一笔止损约亏 20x × 2% × 1000 = 400 USDT（含费用约 424）。
-        # 低于 70 分的信号仍按风险预算，止损亏约 20 USDT（4% × 0.5 系数）。
+        # v2.0.0-p20：低于 70 分的信号也全部 20x，止损亏损与高分信号同档
+        # （回测纸面口径不建模可用保证金上限，名义直接 20x × 权益）。
         r = one([(100, 100, 100, 100), (100, 100.5, 97, 97.5)])
         self.assertEqual(r["exit_reasons"], {"STOP_LOSS": 1})
         self.assertTrue(400 < -r["net_pnl_usdt"] <= 450, r)
@@ -55,7 +56,7 @@ class BacktestTests(unittest.TestCase):
         self.assertGreater(r["costs_usdt"]["slippage"], 0)
         low = one([(100, 100, 100, 100), (100, 100.5, 97, 97.5)], score=60)
         self.assertEqual(low["exit_reasons"], {"STOP_LOSS": 1})
-        self.assertTrue(15 < -low["net_pnl_usdt"] <= 30, low)
+        self.assertTrue(400 < -low["net_pnl_usdt"] <= 450, low)
 
     def test_stop_wins_when_both_touched_and_gap_is_worse(self):
         self.assertEqual(one([(100,) * 4, (100, 110, 97, 105)])["exit_reasons"], {"STOP_LOSS": 1})

@@ -141,20 +141,20 @@ class PaperFlowTests(unittest.TestCase):
 
     def test_portfolio_reject_is_logged(self):
         # v2.0.0-p7：模拟盘取消了组合风险上限，组合上限本身不再拒单。
-        # v2.0.0-p14：取而代之的是逐仓保证金门——大额持仓已锁 100U 保证金，
-        # 可用只剩 900U，新信号（保证金约 1000U）被保证金门拒绝，且拒绝
-        # 记进 paper_signals（面板能看到为什么没开）。实盘的组合限制未动
-        # （在 risk_budget unlimited=False 路径上另有测试）。
+        # v2.0.0-p14：取而代之的是逐仓保证金门（拒绝路径在 p14 测试覆盖）。
+        # v2.0.0-p20：纸面新单全部 20x 且名义按可用保证金放大
+        # （20x × 可用/1.05），保证金门必然能过——大额持仓锁 100U 后，
+        # 新信号不再被保证金门拒绝，而是按剩余可用保证金定仓开出。
+        # 实盘的组合限制未动（在 risk_budget unlimited=False 路径上另有测试）。
         main._paper_open_from_webhook({"signal_id": "big", "symbol": "BBBUSDT", "direction": "LONG"},
                                       {"entry": 100, "stop": 90, "tp1": 110, "tp2": 120, "quantity": 20})
         res = main.webhook_signal(_Req(), self._payload("p2-4"))
-        self.assertFalse(res.get("paper_trade_opened"), res)
-        self.assertIn("保证金不足", res.get("reason", ""))
+        self.assertTrue(res.get("paper_trade_opened"), res)
+        self.assertEqual(res["leverage"], 20)
         with main._paper_connect() as conn:
             row = conn.execute(
                 "SELECT status, reason FROM paper_signals WHERE signal_id='p2-4'").fetchone()
-        self.assertEqual(row["status"], "rejected")
-        self.assertIn("保证金不足", row["reason"])
+        self.assertEqual(row["status"], "opened")
 
     def test_rollback_switch_restores_swing_stop(self):
         os.environ["RISK_V2"] = "false"

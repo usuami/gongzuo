@@ -269,8 +269,8 @@ class LabRecordTests(FixtureBase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p19")
-        self.assertEqual(main.app.version, "2.0.0-p19")
+        self.assertEqual(main.VERSION, "2.0.0-p20")
+        self.assertEqual(main.app.version, "2.0.0-p20")
         self.assertEqual(main._strategy_scan_limit() if "STRATEGY_SCAN_SYMBOLS" not in os.environ else 120, 120)
 
 
