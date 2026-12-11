@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p22，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p23，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p22"
+VERSION = "2.0.0-p23"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -858,6 +858,7 @@ def _risk_state() -> dict[str, Any]:
     equity_paper=_AI_CAPITAL_USDT+realized+unrealized
     used=_paper_used_margin(opened)
     state["used_margin_usdt"]=round(used,8)
+    state["equity_paper_usdt"]=round(equity_paper,8)
     state["free_margin_usdt"]=round(max(0.0, equity_paper-used),8)
     state["margin_used_pct"]=round(used/equity_paper,6) if equity_paper>0 else 0.0
     return state
@@ -869,7 +870,10 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
     仅模拟盘调用（实盘走 _validate_webhook_signal 的原逻辑）。v2.0.0-p22 起纸面
     新单按评分分档杠杆定名义价值（≥85→50x、75~85→30x、65~75→20x、<65→10x），
     名义另受可用保证金上限约束：杠杆 × 可用保证金 / 1.05，保证金门保留且必然
-    能过；开一单锁掉大部分可用保证金，后续单按剩余可用缩小，自然开得少。"""
+    能过；开一单锁掉大部分可用保证金，后续单按剩余可用缩小，自然开得少。
+    v2.0.0-p23 起再加单笔止损金额上限：打到止损的亏损（含成本估计）
+    不超过当前纸面权益的 30%，超过自动缩仓（risk_engine.stop_risk_cap_notional）。
+    只影响纸面新单；现有持仓、模拟盘、实盘不动。"""
     score_result = score_result or {}
     score = score_result.get("score")
     atr = (score_result.get("indicators") or {}).get("atr")
@@ -896,6 +900,17 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
         # （名义/杠杆）× 1.05 缓冲恰好 ≤ 可用，保证金门必然能过；权益
         # 低于本金时也不会像 p7 定仓那样被缓冲永久拦住。
         max_notional = min(max_notional, tl * max(free_margin, 0.0) / MARGIN_BUFFER)
+    # v2.0.0-p23：单笔止损金额上限。权益口径用纸面权益（本金+已实现+
+    # 未实现，与 /paper 一致）；调用方给了更小的 requested_equity 时按小的算。
+    equity_for_cap = state.get("equity_paper_usdt")
+    if requested_equity and requested_equity > 0 and equity_for_cap:
+        equity_for_cap = min(equity_for_cap, requested_equity)
+    stop_cap_notional = risk_engine.stop_risk_cap_notional(
+        equity_for_cap or 0.0, entry, levels["stop_distance"])
+    capped_by_stop_risk = bool(stop_cap_notional is not None
+                               and stop_cap_notional < max_notional)
+    if capped_by_stop_risk:
+        max_notional = stop_cap_notional
     preview = _build_order_preview(
         {"symbol": symbol, "side": direction, "entry": entry, "stop": levels["stop"],
          "tp1": levels["tp1"], "tp2": levels["tp2"], "equity_usdt": budget["equity"]},
@@ -906,6 +921,10 @@ def _risk_v2_preview(symbol: str, direction: str, entry: float, requested_equity
         preview.update(risk_model="v2", atr=atr, initial_stop=levels["stop"], best_price=entry,
                        r_distance=levels["stop_distance"],
                        risk_factors=budget["factors"], capped_by_portfolio=budget["capped_by_portfolio"],
+                       capped_by_stop_risk=capped_by_stop_risk,
+                       stop_risk_cap_usdt=(round(risk_engine.STOP_RISK_CAP_PCT_OF_EQUITY
+                                                 * equity_for_cap, 8)
+                                           if equity_for_cap else None),
                        params=_tunable_params())
     return preview
 

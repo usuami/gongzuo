@@ -29,7 +29,7 @@ class TierTests(unittest.TestCase):
                  "losing_streak": 0, "day_pnl": 0.0, "open_risk": 0.0,
                  "open_risk_long": 0.0, "open_risk_short": 0.0,
                  "open_notional": 0.0, "open_count": 0,
-                 "free_margin_usdt": free}
+                 "free_margin_usdt": free, "equity_paper_usdt": 5.13}
         with mock.patch.object(main.market_router, "instrument_size_rules",
                                return_value=RULES_SMALL), \
              mock.patch.object(main, "_AI_CAPITAL_USDT", 10.0), \
@@ -41,7 +41,13 @@ class TierTests(unittest.TestCase):
         pv = self._preview(90)
         self.assertTrue(pv["ok"], pv)
         self.assertEqual(pv["leverage"], 50)
-        self.assertAlmostEqual(pv["notional_usdt"], 50 * 5.0 / 1.05, delta=1.0)
+        # v2.0.0-p23：止损距离 1% 时单笔止损上限（权益 30%）先于
+        # 可用保证金上限生效，名义约 0.3×5.13/(1%+成本) ≈ 144U，
+        # 小于 p22 的 50×5/1.05 ≈ 238U；档位杠杆本身不变。
+        self.assertTrue(pv["capped_by_stop_risk"])
+        self.assertAlmostEqual(
+            pv["notional_usdt"],
+            0.30 * 5.13 / (0.01 + risk_engine.cost_rate()), delta=1.0)
         # 锁的保证金与低倍档相同：名义/杠杆 × 1.05 ≤ 可用
         self.assertLessEqual(pv["notional_usdt"] / 50 * main.MARGIN_BUFFER, 5.0 + 1e-9)
 
@@ -52,8 +58,8 @@ class TierTests(unittest.TestCase):
         self.assertAlmostEqual(pv["notional_usdt"], 20 * 5.0 / 1.05, delta=1.0)
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p22")
-        self.assertEqual(main.health()["version"], "2.0.0-p22")
+        self.assertEqual(main.VERSION, "2.0.0-p23")
+        self.assertEqual(main.health()["version"], "2.0.0-p23")
 
 
 if __name__ == "__main__":

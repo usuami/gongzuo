@@ -86,8 +86,8 @@ class FlatBookOpenTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_is_2_0_0_p20(self):
-        self.assertEqual(main.VERSION, "2.0.0-p22")
-        self.assertEqual(main.health()["version"], "2.0.0-p22")
+        self.assertEqual(main.VERSION, "2.0.0-p23")
+        self.assertEqual(main.health()["version"], "2.0.0-p23")
 
 
 if __name__ == "__main__":

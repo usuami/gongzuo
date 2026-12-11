@@ -110,6 +110,28 @@ def target_leverage(score: Optional[float]) -> Optional[float]:
     return 10.0
 
 
+# v2.0.0-p23：纸面单笔止损金额上限（占当前纸面权益比例）。
+# p22 分档定仓只锁保证金、不管止损金额：低分档（10x）遇宽止损时，
+# 一单止损可吃掉大半权益（2026-12-11 STRK 单：止损距离 7.5%，
+# 名义 97.08U，打到止损亏约 7.31U、占当时权益约 79%）。用户
+# 2026-12-11 决定给新单加单笔止损上限，超过就自动缩仓；杠杆档位
+# 不变，现有持仓不动，只用于纸面（模拟盘/实盘定仓不走这里）。
+STOP_RISK_CAP_PCT_OF_EQUITY = 0.30
+
+
+def stop_risk_cap_notional(equity: float, entry: float,
+                           stop_distance: float) -> Optional[float]:
+    """名义上限：打到止损的亏损（含单边成本估计）不超过权益的
+    STOP_RISK_CAP_PCT_OF_EQUITY。equity/entry/stop_distance 无效时
+    返回 None（调用方不加此上限，沿用原有定仓与风控门）。"""
+    if not equity or equity <= 0 or entry <= 0 or stop_distance <= 0:
+        return None
+    loss_frac = stop_distance / entry + cost_rate()
+    if loss_frac <= 0:
+        return None
+    return STOP_RISK_CAP_PCT_OF_EQUITY * equity / loss_frac
+
+
 def atr_levels(direction: str, entry: float, atr: Optional[float],
                score: Optional[float]) -> dict[str, Any]:
     c = config()
