@@ -88,9 +88,9 @@ class PaperCapTests(unittest.TestCase):
         self.assertEqual(main.MAX_PAPER_POSITIONS, 6)
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p24")
-        self.assertEqual(main.app.version, "2.0.0-p24")
-        self.assertEqual(main.health()["version"], "2.0.0-p24")
+        self.assertEqual(main.VERSION, "2.0.0-p25")
+        self.assertEqual(main.app.version, "2.0.0-p25")
+        self.assertEqual(main.health()["version"], "2.0.0-p25")
 
 
 if __name__ == "__main__":

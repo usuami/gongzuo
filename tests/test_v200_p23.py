@@ -71,8 +71,8 @@ class StopRiskCapPreviewTests(unittest.TestCase):
         self.assertAlmostEqual(pv["notional_usdt"], 50 * 5.0 / 1.05, delta=1.0)
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p24")
-        self.assertEqual(main.health()["version"], "2.0.0-p24")
+        self.assertEqual(main.VERSION, "2.0.0-p25")
+        self.assertEqual(main.health()["version"], "2.0.0-p25")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""v2.0.0-p24: dashboard tabbed layout, positions first (UI only)."""
+"""v2.0.0-p25: dashboard tabbed layout, positions first (UI only)."""
 import os, re, unittest
 
 DASH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard.html")
@@ -19,8 +19,8 @@ class TestP24DashboardTabs(unittest.TestCase):
         for h in heads:
             self.assertIn(f"'{h}'", self.html, h)
 
-    def test_mobile_bottom_tabbar_and_compact(self):
-        self.assertIn("env(safe-area-inset-bottom)", self.html)
+    def test_mobile_top_tabbar_and_compact(self):
+        self.assertIn(".nav{position:sticky;top:8px", self.html)
         self.assertIn(".hero,.notice{display:none!important}", self.html)
 
 if __name__ == "__main__":

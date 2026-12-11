@@ -122,11 +122,11 @@ loadScreener();setInterval(loadScreener,15000);
 #tabPanels .panel.wide-tab{grid-column:1/-1}
 .nav{position:sticky;top:8px;z-index:8}
 @media(max-width:850px){
- .shell{padding:12px 12px 84px}
+ .shell{padding:12px 12px 40px}
  #tabPanels{grid-template-columns:1fr;gap:10px}
  .panel{padding:13px}
  .metrics{gap:8px}.metric{padding:10px}
- .nav{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));top:auto;margin:0;z-index:20;box-shadow:0 8px 28px #000a;justify-content:space-around}
+ .nav{position:sticky;top:8px;margin:0 0 12px;z-index:20;box-shadow:0 8px 28px #000a;justify-content:space-around}
  .nav button{flex:1;padding:11px 4px;font-size:13px}
  .brand small{display:none}
 }

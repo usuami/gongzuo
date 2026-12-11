@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p24，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p25，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p24"
+VERSION = "2.0.0-p25"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -1676,6 +1676,7 @@ def _engine_loop() -> None:
 @app.on_event("startup")
 def _start_paper_engine() -> None:
     _load_trade_mode()
+    _load_ai_capital()
     if _env_bool("PAPER_ENGINE_AUTORUN", True) and not _ENGINE_STATE["running"]:
         threading.Thread(target=_engine_loop, name="paper-engine", daemon=True).start()
 
@@ -1771,6 +1772,7 @@ def set_settings(payload: dict = Body(...), x_admin_token: Optional[str] = Heade
         return JSONResponse(status_code=400, content={"ok": False, "reason": "额度范围 0.01 至 100000"})
     _AI_CAPITAL_USDT = value
     persisted = _save_settings()
+    _persist_ai_capital()
     return {"ok": True, "persisted": persisted, "ai_capital_usdt": value}
 
 
@@ -2441,6 +2443,42 @@ def _set_trade_mode(mode: str) -> bool:
     except Exception:
         pass
     return persisted
+
+
+def _persist_ai_capital() -> None:
+    """v2.0.0-p25：ai_capital 写进数据库 strategy_state（__ai_capital__ 行），
+    部署/重启不再回退到环境变量。数据库写失败不抛错。"""
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            if conn.execute("SELECT 1 FROM strategy_state WHERE strategy='__ai_capital__'").fetchone():
+                conn.execute("UPDATE strategy_state SET status=?,updated_at=? WHERE strategy='__ai_capital__'",
+                             (repr(_AI_CAPITAL_USDT), _now_iso()))
+            else:
+                conn.execute("INSERT INTO strategy_state(strategy,status,reason,updated_at) VALUES('__ai_capital__',?,NULL,?)",
+                             (repr(_AI_CAPITAL_USDT), _now_iso()))
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _load_ai_capital() -> None:
+    """启动时加载 ai_capital：数据库 __ai_capital__ 行优先，其次设置文件/环境变量
+    （模块加载时已读）。数据库无记录时把当前值写入，之后以数据库为准。"""
+    global _AI_CAPITAL_USDT
+    try:
+        _paper_init()
+        with _paper_connect() as conn:
+            row = conn.execute("SELECT status FROM strategy_state WHERE strategy='__ai_capital__'").fetchone()
+        if row:
+            value = float(row["status"])
+            if 0.01 <= value <= 100000:
+                _AI_CAPITAL_USDT = value
+                _save_settings()
+                return
+    except Exception:
+        pass
+    _persist_ai_capital()
 
 
 def _load_trade_mode() -> None:
