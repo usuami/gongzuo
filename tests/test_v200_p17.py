@@ -44,8 +44,8 @@ def _candles(n=100):
 
 class TestScanLimit(unittest.TestCase):
     def test_version_is_p17(self):
-        self.assertEqual(main.VERSION, "2.0.0-p26")
-        self.assertEqual(main.health()["version"], "2.0.0-p26")
+        self.assertEqual(main.VERSION, "2.0.0-p28")
+        self.assertEqual(main.health()["version"], "2.0.0-p28")
 
     def test_default_is_120(self):  # p18：币池随流动性分档变大，默认 49 → 120
         with _no_scan_env():
