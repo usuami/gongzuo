@@ -1,4 +1,4 @@
-"""v2.0.0-p28: tab panels stay in DOM so loaders can write into hidden tabs."""
+"""v2.0.0-p29: tab panels stay in DOM so loaders can write into hidden tabs."""
 import os, unittest
 
 DASH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "dashboard.html")

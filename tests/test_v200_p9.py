@@ -212,8 +212,8 @@ class PaperLadderTests(unittest.TestCase):
         self.assertAlmostEqual(pv["r_distance"], abs(p["entry"] - p["stop"]))
 
     def test_version_is_p9(self):
-        self.assertEqual(main.VERSION, "2.0.0-p28")
-        self.assertEqual(main.health()["version"], "2.0.0-p28")
+        self.assertEqual(main.VERSION, "2.0.0-p29")
+        self.assertEqual(main.health()["version"], "2.0.0-p29")
 
 
 if __name__ == "__main__":

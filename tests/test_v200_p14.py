@@ -140,9 +140,9 @@ class MarginGateTests(_TempDB):
         self.assertEqual(main.MAX_PAPER_POSITIONS, 6)
 
     def test_version(self):
-        self.assertEqual(main.VERSION, "2.0.0-p28")
-        self.assertEqual(main.app.version, "2.0.0-p28")
-        self.assertEqual(main.health()["version"], "2.0.0-p28")
+        self.assertEqual(main.VERSION, "2.0.0-p29")
+        self.assertEqual(main.app.version, "2.0.0-p29")
+        self.assertEqual(main.health()["version"], "2.0.0-p29")
 
 
 class LiquidationFormulaTests(unittest.TestCase):
