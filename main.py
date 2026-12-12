@@ -1,4 +1,4 @@
-"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p32，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
+"""NEXUS QUANT — OKX USDT 永续信号与交易服务（v2.0.0-p33，阶段 5/6：策略竞争、自动淘汰、晋级与实盘安全）
 
 行情：仅使用 OKX 在线 USDT 线性永续合约，不调用 Binance 行情或下单接口。
 默认：纸面模式；三档交易模式（纸面/模拟盘/实盘）由看板切换，实盘路径可用
@@ -39,7 +39,7 @@ import screener
 from fastapi import Body, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-VERSION = "2.0.0-p32"
+VERSION = "2.0.0-p33"
 
 # ---------------------------------------------------------------- 配置
 TELEGRAM_CHANNEL_URL = "https://t.me/s/binanceai888"
@@ -52,14 +52,7 @@ TELEGRAM_HEADERS = {
 }
 TELEGRAM_MAX_POSTS = 20
 
-BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
-# 币安备路：data-api.binance.vision，同参数。v1.3.2 起币安重新排第一，
-# api.binance.com 在 Render 上常返回 451，vision 在 2026-12-07 实测
-# 返回 418 I'm a teapot，两路都可能被挡，挡住时自动往后走 OKX/Kraken。
-BINANCE_VISION_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
-# Kraken 公开 OHLC，无需 Key。OKX 不通时改调 Kraken。
-KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
 
 LEDGER_PATH = os.environ.get(
     "PAPER_LEDGER",
@@ -67,7 +60,7 @@ LEDGER_PATH = os.environ.get(
 )
 
 # AI 资金授权上限：不是交易所账户余额，而是 AI 在本系统内可用于计算仓位的额度。
-# 默认 15 USDT 仅为模拟盘初始值；实盘前仍必须读取币安真实可用余额并取两者较小值。
+# 默认 15 USDT 仅为模拟盘初始值；实盘定仓仍取该额度与 OKX 可用余额的较小值。
 def _initial_ai_capital() -> float:
     try:
         value = float(os.environ.get("AI_CAPITAL_USDT", "15"))
@@ -153,29 +146,6 @@ TG_OFF_BOTTOM_MAX = 35.0
 # 首次启动、没有任何模式记录时决定默认模式，之后改它不再切换环境。
 # 只要有一条不满足，就只做模拟 / 演练，绝不调用 OKX 下单接口。
 # 用户原话是“先不下”，所以出厂状态就是 DRY_RUN=true，只演练不发单。
-BINANCE_FAPI_BASE = "https://fapi.binance.com"
-# 实盘白名单：BTC/ETH/SOL/XRP/DOGE 永续。Meme BSC 土狗不在币安合约
-# 上线，任何其他币一律不走实盘，只能记模拟单。
-# 步长与最小名义以币安合约实际规则为准（2026-12-07 核对）：
-# BTC 步长 0.001、最小名义 50 USDT；ETH 步长 0.001、最小名义 20 USDT；
-# SOL 步长 0.01、XRP 步长 0.1、DOGE 步长 1，最小名义都是 5 USDT。
-# 注意 ETH 步长是 0.001 不是 0.01（旧代码写 0.01 偏保守，已修正）。
-LIVE_ALLOWLIST: dict[str, dict[str, float]] = {
-    "BTCUSDT": {"step": 0.001, "min_qty": 0.001},
-    "ETHUSDT": {"step": 0.001, "min_qty": 0.001},
-    "SOLUSDT": {"step": 0.01, "min_qty": 0.01},
-    "XRPUSDT": {"step": 0.1, "min_qty": 0.1},
-    "DOGEUSDT": {"step": 1, "min_qty": 1},
-}
-# 各币最小名义价值（币安合约实际值，2026-12-07 核对；不在表里的币默认 5）。
-MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
-    "BTCUSDT": 50.0,
-    "ETHUSDT": 20.0,
-    "SOLUSDT": 5.0,
-    "XRPUSDT": 5.0,
-    "DOGEUSDT": 5.0,
-}
-MIN_NOTIONAL_USDT = 5.0  # 不在上表里的币的默认最小名义价值
 MAX_LEVERAGE = 20  # 用户确认的最高杠杆上限；实际杠杆按风险和保证金动态计算
 RISK_PER_TRADE = 0.04  # 单笔风险预算 = 可用策略本金的 4%
 MAX_OPEN_POSITIONS = 5  # 实盘的最大同时持仓数
@@ -196,7 +166,6 @@ _TREND_KEY = {"BTCUSDT": "btc", "ETHUSDT": "eth", "SOLUSDT": "sol",
               "XRPUSDT": "xrp", "DOGEUSDT": "doge"}
 WEBHOOK_MAX_AGE_SECONDS = 300  # 信号时间戳超过 5 分钟视为过期
 WEBHOOK_DEDUP_SECONDS = 3600  # 同一 id 1 小时内重复推送只记一次
-BINANCE_VIP0_TAKER_RATE = 0.0005  # 仅作账户费率接口不可用时的参考值；实际费率以账户接口为准
 _FEE_RATE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _FEE_CACHE_TTL_SECONDS = 300
 # 已见过的 webhook 信号 id -> 收到时间（秒）。只做 1 小时去重，服务重启即清空。
@@ -1083,8 +1052,8 @@ def _build_order_preview(payload: dict[str, Any], *, risk_usdt: Optional[float] 
         return {"ok": False, "paper_only": True, "executed": False,
                 "symbol": symbol or None, "reason": f"OKX 合约规则不可用，拒绝开仓：{exc}"}
     side_raw = str(payload.get("side") or "LONG").strip().upper()
-    if side_raw in ("LONG", "BUY"): side, binance_side = "LONG", "BUY"
-    elif side_raw in ("SHORT", "SELL"): side, binance_side = "SHORT", "SELL"
+    if side_raw in ("LONG", "BUY"): side, exchange_side = "LONG", "BUY"
+    elif side_raw in ("SHORT", "SELL"): side, exchange_side = "SHORT", "SELL"
     else: return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "side 只能是 LONG/SHORT"}
     entry, stop, tp1, tp2 = (_f(payload.get(k)) for k in ("entry", "stop", "tp1", "tp2"))
     eq_req = _f(payload.get("equity_usdt"), _AI_CAPITAL_USDT)
@@ -1127,7 +1096,7 @@ def _build_order_preview(payload: dict[str, Any], *, risk_usdt: Optional[float] 
     tp1_contracts = math.floor((contracts/2)/lot)*lot
     if tp1_contracts < minsz:
         return {"ok": False, "paper_only": True, "symbol": symbol, "reason": "合约张数太少，无法按最小步长拆分 TP1 半仓"}
-    return {"ok":True,"paper_only":not _live_trading_status()["live_trading"],"symbol":symbol,"side":side,"exchange_side":binance_side,
+    return {"ok":True,"paper_only":not _live_trading_status()["live_trading"],"symbol":symbol,"side":side,"exchange_side":exchange_side,
             "exchange":"OKX","instId":rules["instId"],"entry":entry,"stop":stop,"tp1":tp1,"tp2":tp2,
             "equity_usdt":equity,"ai_capital_usdt":_AI_CAPITAL_USDT,"capital_capped":bool(eq_req and eq_req>_AI_CAPITAL_USDT),
             "risk_usdt":round(risk,6),"stop_distance_pct":round(stop_frac*100,4),"reward_risk":round(rr,2),
@@ -1474,7 +1443,7 @@ def fetch_telegram() -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- 信号源 2：币安 K 线（主）> OKX K 线 > Kraken OHLC（备）
+# ---------------------------------------------------------------- 信号源 2：OKX K 线（唯一行情源）
 # 最近一次 fetch_trend() 拉到的完整收盘价（内部缓存，不进 /signals 返回体），
 # 供 webhook 校验时算近期摆动高低点用；与 /signals 用的是同一批 K 线。
 _LAST_TREND_CLOSES: dict[str, dict[str, list[float]]] = {}

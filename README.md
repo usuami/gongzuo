@@ -1,4 +1,29 @@
-# NEXUS QUANT v2.0.0-p19 — OKX only / Supabase PostgreSQL persistence
+# NEXUS QUANT v2.0.0-p33 — OKX only / Supabase PostgreSQL persistence
+
+## v2.0.0-p33 P1 卫生清理（不碰任何交易逻辑）
+
+- README 版本更新到当前版（此前停在 p19）；下方 p7–p19 章节为历史记录，保留备查。
+- 删除 main.py 里币安/Kraken 时代的死常量与死表（BINANCE_KLINES_URL、
+  BINANCE_VISION_KLINES_URL、KRAKEN_OHLC_URL、BINANCE_FAPI_BASE、
+  BINANCE_VIP0_TAKER_RATE、LIVE_ALLOWLIST、MIN_NOTIONAL_BY_SYMBOL、
+  MIN_NOTIONAL_USDT），均已核实无任何引用；`binance_side` 改名为 `exchange_side`。
+  Telegram 频道名 binanceai888 是真实频道名，保留。
+- 删除孤儿文件 worker.py、fee_engine.py（无任何模块 import，Render 无独立 Worker）。
+- 设置持久化审计结论：设置文件（NEXUS_SETTINGS_PATH，默认 ~/workspace/nexus-settings.json）
+  的 5 个键全部有数据库背书并在启动时加载——ai_capital（__ai_capital__，p25）、
+  trade_mode / trade_mode_prev（__trade_mode__ / __trade_mode_prev__）、
+  entries_halted（__halt__）；live_enabled 只是 trade_mode 的镜像。
+  Render 部署重启丢设置文件不会丢这些状态，文件仅作兜底。
+
+## p20–p32 变更摘要（详见各版 LOCAL-TEST 记录，不随仓库推送）
+
+- p20：纸面新单固定 20x 定仓（用户决定）。
+- p21：模拟盘门槛与纸面一致（去掉晋级批准检查；实盘锁不变）。
+- p22：纸面杠杆按评分分档（≥85→50x、75–85→30x、65–75→20x、<65→10x）。
+- p23：纸面新单单笔止损上限 = 权益 30%（含成本估算，超限自动缩仓）。
+- p24–p26：看板分页（持仓默认）、ai_capital 入库持久化、分页切换修复。
+- p27–p32：看板浅粉简洁主题、标题 GEN、每仓浮盈亏金额、多/空文案、一行说明。
+
 
 ## v2.0.0-p19 候选筛选器：换思路，不再调现有策略（只出报告，不碰任何交易逻辑）
 
@@ -749,7 +774,7 @@ Render Build Command 使用默认 Python 安装依赖即可；`requirements.txt`
 ## 本地检查
 
 ```bash
-python -m py_compile main.py market_router.py worker.py
+python -m py_compile main.py market_router.py
 python -m unittest discover -s tests -p 'test_v200_p5.py' -v         # 需要已安装 fastapi
 python -m unittest discover -s tests -p 'test_v200_p4.py' -v         # 需要已安装 fastapi
 python -m unittest discover -s tests -p 'test_v200_p3.py' -v         # 需要已安装 fastapi
